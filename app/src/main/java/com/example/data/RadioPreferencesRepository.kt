@@ -1,0 +1,323 @@
+package com.example.data
+
+import android.content.Context
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.example.model.AudioSourceType
+import com.example.model.AudioTrackItem
+import com.example.model.IcecastConfig
+import com.example.model.LocalServerConfig
+import com.example.model.MixerState
+import com.example.model.MusicFolderItem
+import com.example.model.RadioSettings
+import com.example.model.TalkMode
+import com.example.model.defaultPresetStreams
+import com.example.radio.MetadataFormatter
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import org.json.JSONArray
+import org.json.JSONObject
+
+private val Context.radioDataStore by preferencesDataStore(name = "galaxie_radio_prefs")
+
+data class PersistedRadioState(
+    val icecastConfig: IcecastConfig = IcecastConfig(),
+    val localServerConfig: LocalServerConfig = LocalServerConfig(),
+    val settings: RadioSettings = RadioSettings(),
+    val mixer: MixerState = MixerState(),
+    val localFolders: List<MusicFolderItem> = emptyList(),
+    val localQueue: List<AudioTrackItem> = emptyList(),
+    val savedStreams: List<AudioTrackItem> = defaultPresetStreams(),
+    val lastSource: AudioSourceType = AudioSourceType.DEVICE_MEDIA,
+    val talkMode: TalkMode = TalkMode.VOICE_OVER
+)
+
+class RadioPreferencesRepository(private val context: Context) {
+
+    private object Keys {
+        val ICE_HOST = stringPreferencesKey("ice_host")
+        val ICE_PORT = intPreferencesKey("ice_port")
+        val ICE_MOUNT = stringPreferencesKey("ice_mount")
+        val ICE_USER = stringPreferencesKey("ice_user")
+        val ICE_PASS = stringPreferencesKey("ice_pass")
+        val ICE_BITRATE = intPreferencesKey("ice_bitrate")
+        val ICE_NAME = stringPreferencesKey("ice_name")
+        val ICE_GENRE = stringPreferencesKey("ice_genre")
+        val ICE_DESC = stringPreferencesKey("ice_desc")
+        val ICE_PUBLIC = booleanPreferencesKey("ice_public")
+        val ICE_SSL = booleanPreferencesKey("ice_ssl")
+
+        val LOCAL_PORT = intPreferencesKey("local_port")
+        val LOCAL_NAME = stringPreferencesKey("local_name")
+
+        val AUTO_ADVANCE = booleanPreferencesKey("auto_advance")
+        val LEAD_TIME_SEC = intPreferencesKey("lead_time_sec")
+        val DUCKING_FADE = booleanPreferencesKey("ducking_fade")
+        val TALK_OVER_DUCK = floatPreferencesKey("talk_over_duck")
+        val RESUME_DELAY_MS = intPreferencesKey("resume_delay_ms")
+        val MIC_MONITOR = booleanPreferencesKey("mic_monitor")
+        val MIC_GAIN = floatPreferencesKey("mic_gain")
+        val AUTO_META = booleanPreferencesKey("auto_meta")
+        val META_TEMPLATE = stringPreferencesKey("meta_template")
+        val KEEP_SCREEN_ON = booleanPreferencesKey("keep_screen_on")
+
+        val MIXER_ENABLED_SOURCES = stringPreferencesKey("mixer_enabled_sources")
+        val MIXER_MIC_VOL = floatPreferencesKey("mixer_mic_vol")
+        val MIXER_DEVICE_VOL = floatPreferencesKey("mixer_device_vol")
+        val MIXER_LOCAL_VOL = floatPreferencesKey("mixer_local_vol")
+        val MIXER_STREAM_VOL = floatPreferencesKey("mixer_stream_vol")
+        val MIXER_MASTER_VOL = floatPreferencesKey("mixer_master_vol")
+        val MIXER_WEBRADIO_OUT = booleanPreferencesKey("mixer_webradio_out")
+        val MIXER_LOCAL_WIFI_OUT = booleanPreferencesKey("mixer_local_wifi_out")
+
+        val LOCAL_FOLDERS_JSON = stringPreferencesKey("local_folders_json")
+        val LOCAL_QUEUE_JSON = stringPreferencesKey("local_queue_json")
+        val SAVED_STREAMS_JSON = stringPreferencesKey("saved_streams_json")
+        val LAST_SOURCE = stringPreferencesKey("last_source")
+        val TALK_MODE = stringPreferencesKey("talk_mode")
+    }
+
+    val stateFlow: Flow<PersistedRadioState> = context.radioDataStore.data.map { prefs ->
+        val icecast = IcecastConfig(
+            host = prefs[Keys.ICE_HOST] ?: "stream.galaxie-radio.fr",
+            port = prefs[Keys.ICE_PORT] ?: 8000,
+            mountPoint = prefs[Keys.ICE_MOUNT] ?: "/live",
+            username = prefs[Keys.ICE_USER] ?: "source",
+            password = prefs[Keys.ICE_PASS] ?: "",
+            bitrateKbps = prefs[Keys.ICE_BITRATE] ?: 128,
+            stationName = prefs[Keys.ICE_NAME] ?: "Galaxie Radio",
+            stationGenre = prefs[Keys.ICE_GENRE] ?: "Hits / Electro / Live",
+            stationDescription = prefs[Keys.ICE_DESC] ?: "Diffusion en direct depuis Galaxie Radio Mobile",
+            isPublic = prefs[Keys.ICE_PUBLIC] ?: false,
+            useSsl = prefs[Keys.ICE_SSL] ?: false
+        )
+
+        val localServer = LocalServerConfig(
+            port = prefs[Keys.LOCAL_PORT] ?: 8080,
+            stationName = prefs[Keys.LOCAL_NAME] ?: "Galaxie Radio Local"
+        )
+
+        val settings = RadioSettings(
+            autoAdvancePlaylist = prefs[Keys.AUTO_ADVANCE] ?: true,
+            leadTimeSeconds = prefs[Keys.LEAD_TIME_SEC] ?: 1,
+            duckingFadeEnabled = prefs[Keys.DUCKING_FADE] ?: true,
+            talkOverDuckVolume = prefs[Keys.TALK_OVER_DUCK] ?: 0.22f,
+            resumeDelayMs = prefs[Keys.RESUME_DELAY_MS] ?: 400,
+            micMonitorEnabled = prefs[Keys.MIC_MONITOR] ?: false,
+            micGain = prefs[Keys.MIC_GAIN] ?: 1.0f,
+            autoUpdateStreamMetadata = prefs[Keys.AUTO_META] ?: true,
+            metadataTemplate = prefs[Keys.META_TEMPLATE] ?: MetadataFormatter.DEFAULT_TEMPLATE,
+            keepScreenOnWhileLive = prefs[Keys.KEEP_SCREEN_ON] ?: true
+        )
+
+        val enabledSources = prefs[Keys.MIXER_ENABLED_SOURCES]
+            ?.split(",")
+            ?.mapNotNull { runCatching { AudioSourceType.valueOf(it.trim()) }.getOrNull() }
+            ?.toSet()
+            ?.ifEmpty { setOf(AudioSourceType.DEVICE_MEDIA) }
+            ?: setOf(AudioSourceType.DEVICE_MEDIA)
+
+        val mixer = MixerState(
+            micVolume = prefs[Keys.MIXER_MIC_VOL] ?: 1.0f,
+            enabledMusicSources = enabledSources,
+            deviceMusicVolume = prefs[Keys.MIXER_DEVICE_VOL] ?: 1.0f,
+            localFilesVolume = prefs[Keys.MIXER_LOCAL_VOL] ?: 1.0f,
+            streamVolume = prefs[Keys.MIXER_STREAM_VOL] ?: 1.0f,
+            masterVolume = prefs[Keys.MIXER_MASTER_VOL] ?: 1.0f,
+            webRadioOutputEnabled = prefs[Keys.MIXER_WEBRADIO_OUT] ?: false,
+            localWifiOutputEnabled = prefs[Keys.MIXER_LOCAL_WIFI_OUT] ?: false
+        )
+
+        val localFolders = prefs[Keys.LOCAL_FOLDERS_JSON]?.let { decodeFolders(it) } ?: emptyList()
+
+        val localQueue = prefs[Keys.LOCAL_QUEUE_JSON]?.let { decodeTrackList(it, AudioSourceType.LOCAL_FILES) }
+            ?: emptyList()
+
+        val savedStreams = prefs[Keys.SAVED_STREAMS_JSON]?.let { decodeTrackList(it, AudioSourceType.EXTERNAL_STREAM) }
+            ?.ifEmpty { defaultPresetStreams() }
+            ?: defaultPresetStreams()
+
+        val lastSource = prefs[Keys.LAST_SOURCE]?.let { name ->
+            runCatching { AudioSourceType.valueOf(name) }.getOrNull()
+        } ?: AudioSourceType.DEVICE_MEDIA
+
+        val talkMode = prefs[Keys.TALK_MODE]?.let { name ->
+            runCatching { TalkMode.valueOf(name) }.getOrNull()
+        } ?: TalkMode.VOICE_OVER
+
+        PersistedRadioState(
+            icecastConfig = icecast,
+            localServerConfig = localServer,
+            settings = settings,
+            mixer = mixer,
+            localFolders = localFolders,
+            localQueue = localQueue,
+            savedStreams = savedStreams,
+            lastSource = lastSource,
+            talkMode = talkMode
+        )
+    }
+
+    suspend fun saveMixer(mixer: MixerState) {
+        context.radioDataStore.edit { prefs ->
+            prefs[Keys.MIXER_ENABLED_SOURCES] = mixer.enabledMusicSources.joinToString(",") { it.name }
+            prefs[Keys.MIXER_MIC_VOL] = mixer.micVolume
+            prefs[Keys.MIXER_DEVICE_VOL] = mixer.deviceMusicVolume
+            prefs[Keys.MIXER_LOCAL_VOL] = mixer.localFilesVolume
+            prefs[Keys.MIXER_STREAM_VOL] = mixer.streamVolume
+            prefs[Keys.MIXER_MASTER_VOL] = mixer.masterVolume
+            prefs[Keys.MIXER_WEBRADIO_OUT] = mixer.webRadioOutputEnabled
+            prefs[Keys.MIXER_LOCAL_WIFI_OUT] = mixer.localWifiOutputEnabled
+        }
+    }
+
+    suspend fun saveIcecastConfig(config: IcecastConfig) {
+        context.radioDataStore.edit { prefs ->
+            prefs[Keys.ICE_HOST] = config.host
+            prefs[Keys.ICE_PORT] = config.port
+            prefs[Keys.ICE_MOUNT] = config.mountPoint
+            prefs[Keys.ICE_USER] = config.username
+            prefs[Keys.ICE_PASS] = config.password
+            prefs[Keys.ICE_BITRATE] = config.bitrateKbps
+            prefs[Keys.ICE_NAME] = config.stationName
+            prefs[Keys.ICE_GENRE] = config.stationGenre
+            prefs[Keys.ICE_DESC] = config.stationDescription
+            prefs[Keys.ICE_PUBLIC] = config.isPublic
+            prefs[Keys.ICE_SSL] = config.useSsl
+        }
+    }
+
+    suspend fun saveLocalServerConfig(config: LocalServerConfig) {
+        context.radioDataStore.edit { prefs ->
+            prefs[Keys.LOCAL_PORT] = config.port
+            prefs[Keys.LOCAL_NAME] = config.stationName
+        }
+    }
+
+    suspend fun saveSettings(settings: RadioSettings) {
+        context.radioDataStore.edit { prefs ->
+            prefs[Keys.AUTO_ADVANCE] = settings.autoAdvancePlaylist
+            prefs[Keys.LEAD_TIME_SEC] = settings.leadTimeSeconds
+            prefs[Keys.DUCKING_FADE] = settings.duckingFadeEnabled
+            prefs[Keys.TALK_OVER_DUCK] = settings.talkOverDuckVolume
+            prefs[Keys.RESUME_DELAY_MS] = settings.resumeDelayMs
+            prefs[Keys.MIC_MONITOR] = settings.micMonitorEnabled
+            prefs[Keys.MIC_GAIN] = settings.micGain
+            prefs[Keys.AUTO_META] = settings.autoUpdateStreamMetadata
+            prefs[Keys.META_TEMPLATE] = settings.metadataTemplate
+            prefs[Keys.KEEP_SCREEN_ON] = settings.keepScreenOnWhileLive
+        }
+    }
+
+    suspend fun saveLocalFolders(folders: List<MusicFolderItem>) {
+        context.radioDataStore.edit { prefs ->
+            prefs[Keys.LOCAL_FOLDERS_JSON] = encodeFolders(folders)
+        }
+    }
+
+    suspend fun saveLocalQueue(tracks: List<AudioTrackItem>) {
+        context.radioDataStore.edit { prefs ->
+            prefs[Keys.LOCAL_QUEUE_JSON] = encodeTrackList(tracks)
+        }
+    }
+
+    suspend fun saveExternalStreams(streams: List<AudioTrackItem>) {
+        context.radioDataStore.edit { prefs ->
+            prefs[Keys.SAVED_STREAMS_JSON] = encodeTrackList(streams)
+        }
+    }
+
+    suspend fun saveLastSource(sourceType: AudioSourceType) {
+        context.radioDataStore.edit { prefs ->
+            prefs[Keys.LAST_SOURCE] = sourceType.name
+        }
+    }
+
+    suspend fun saveTalkMode(mode: TalkMode) {
+        context.radioDataStore.edit { prefs ->
+            prefs[Keys.TALK_MODE] = mode.name
+        }
+    }
+
+    private fun encodeFolders(folders: List<MusicFolderItem>): String {
+        val arr = JSONArray()
+        folders.forEach { f ->
+            arr.put(
+                JSONObject()
+                    .put("id", f.id)
+                    .put("treeUriString", f.treeUriString)
+                    .put("displayName", f.displayName)
+                    .put("trackCount", f.trackCount)
+                    .put("subfolderCount", f.subfolderCount)
+            )
+        }
+        return arr.toString()
+    }
+
+    private fun decodeFolders(json: String): List<MusicFolderItem> = runCatching {
+        val arr = JSONArray(json)
+        buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                add(
+                    MusicFolderItem(
+                        id = o.optString("id", "folder_$i"),
+                        treeUriString = o.optString("treeUriString", ""),
+                        displayName = o.optString("displayName", "Dossier"),
+                        trackCount = o.optInt("trackCount", 0),
+                        subfolderCount = o.optInt("subfolderCount", 0)
+                    )
+                )
+            }
+        }.filter { it.treeUriString.isNotBlank() }
+    }.getOrDefault(emptyList())
+
+    private fun encodeTrackList(tracks: List<AudioTrackItem>): String {
+        val arr = JSONArray()
+        tracks.forEach { t ->
+            val obj = JSONObject()
+                .put("id", t.id)
+                .put("uriString", t.uriString)
+                .put("title", t.title)
+                .put("artist", t.artist)
+                .put("album", t.album)
+                .put("durationMs", t.durationMs)
+                .put("genre", t.genre)
+                .put("bitrateHint", t.bitrateHint)
+                .put("folderPath", t.folderPath)
+                .put("parentFolderUri", t.parentFolderUri)
+            arr.put(obj)
+        }
+        return arr.toString()
+    }
+
+    private fun decodeTrackList(json: String, sourceType: AudioSourceType): List<AudioTrackItem> {
+        return runCatching {
+            val arr = JSONArray(json)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    add(
+                        AudioTrackItem(
+                            id = obj.optString("id", "${sourceType.name}_$i"),
+                            uriString = obj.optString("uriString", ""),
+                            title = obj.optString("title", "Sans titre"),
+                            artist = obj.optString("artist", "Artiste inconnu"),
+                            album = obj.optString("album", ""),
+                            durationMs = obj.optLong("durationMs", 0L),
+                            sourceType = sourceType,
+                            genre = obj.optString("genre", ""),
+                            bitrateHint = obj.optInt("bitrateHint", 128),
+                            folderPath = obj.optString("folderPath", ""),
+                            parentFolderUri = obj.optString("parentFolderUri", "")
+                        )
+                    )
+                }
+            }.filter { it.uriString.isNotBlank() }
+        }.getOrDefault(emptyList())
+    }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Galaxie Radio",
+  "description": "Studio de diffusion radio mobile : webradio Icecast/locale, sortie Bluetooth ou filaire, lecture des fichiers/flux/musique de l'appareil et prise de parole programmée à la fin du titre.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

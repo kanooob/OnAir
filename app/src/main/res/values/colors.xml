@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="galaxie_bg">#0A0C10</color>
+    <color name="galaxie_surface">#131720</color>
+    <color name="galaxie_accent">#FF3B4E</color>
+    <color name="galaxie_amber">#FFB020</color>
+</resources>
