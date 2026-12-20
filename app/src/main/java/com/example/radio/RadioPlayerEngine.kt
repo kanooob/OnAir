@@ -42,14 +42,27 @@ class RadioPlayerEngine(
     private var isPrepared: Boolean = false
     private var isPausedForMic: Boolean = false
     private var baseVolume: Float = 1.0f
+    private var localOutputEnabled: Boolean = true
 
     private val _nowPlaying = MutableStateFlow(NowPlayingInfo(sourceType = AudioSourceType.LOCAL_FILES))
     val nowPlaying: StateFlow<NowPlayingInfo> = _nowPlaying.asStateFlow()
 
+    private fun effectiveLocalVolume(raw: Float = baseVolume): Float =
+        if (localOutputEnabled) raw.coerceIn(0f, 1f) else 0f
+
+    fun setLocalOutputEnabled(enabled: Boolean) {
+        localOutputEnabled = enabled
+        if (isPrepared && !isPausedForMic) {
+            val v = effectiveLocalVolume()
+            runCatching { mediaPlayer?.setVolume(v, v) }
+        }
+    }
+
     fun setBaseVolume(volume: Float) {
         baseVolume = volume.coerceIn(0f, 1f)
         if (isPrepared && !isPausedForMic) {
-            runCatching { mediaPlayer?.setVolume(baseVolume, baseVolume) }
+            val v = effectiveLocalVolume()
+            runCatching { mediaPlayer?.setVolume(v, v) }
         }
     }
 
@@ -100,7 +113,8 @@ class RadioPlayerEngine(
             player.setOnPreparedListener { mp ->
                 isPrepared = true
                 val dur = if (track.sourceType == AudioSourceType.EXTERNAL_STREAM) 0L else mp.duration.toLong().coerceAtLeast(0L)
-                mp.setVolume(baseVolume, baseVolume)
+                val v = effectiveLocalVolume()
+                mp.setVolume(v, v)
                 mp.start()
                 _nowPlaying.value = _nowPlaying.value.copy(
                     durationMs = dur,
@@ -151,7 +165,8 @@ class RadioPlayerEngine(
             _nowPlaying.value = _nowPlaying.value.copy(isPlaying = false)
             false
         } else {
-            mp.setVolume(baseVolume, baseVolume)
+            val v = effectiveLocalVolume()
+            mp.setVolume(v, v)
             mp.start()
             _nowPlaying.value = _nowPlaying.value.copy(isPlaying = true)
             startPolling()
@@ -178,12 +193,13 @@ class RadioPlayerEngine(
         fadeJob = scope.launch {
             val steps = 8
             for (i in steps downTo 1) {
-                val vol = baseVolume * (i.toFloat() / steps.toFloat())
+                val vol = effectiveLocalVolume(baseVolume * (i.toFloat() / steps.toFloat()))
                 runCatching { mp.setVolume(vol, vol) }
                 delay(45L)
             }
             runCatching { mp.pause() }
-            runCatching { mp.setVolume(baseVolume, baseVolume) }
+            val v = effectiveLocalVolume()
+            runCatching { mp.setVolume(v, v) }
             _nowPlaying.value = _nowPlaying.value.copy(isPlaying = false)
             onPaused()
         }
@@ -196,7 +212,8 @@ class RadioPlayerEngine(
         fadeJob?.cancel()
         if (!fade) {
             runCatching {
-                mp.setVolume(baseVolume, baseVolume)
+                val v = effectiveLocalVolume()
+                mp.setVolume(v, v)
                 mp.start()
             }
             _nowPlaying.value = _nowPlaying.value.copy(isPlaying = true)
@@ -204,7 +221,8 @@ class RadioPlayerEngine(
             return
         }
         runCatching {
-            mp.setVolume((baseVolume * 0.05f).coerceAtLeast(0f), (baseVolume * 0.05f).coerceAtLeast(0f))
+            val v = effectiveLocalVolume((baseVolume * 0.05f).coerceAtLeast(0f))
+            mp.setVolume(v, v)
             mp.start()
         }
         _nowPlaying.value = _nowPlaying.value.copy(isPlaying = true)
@@ -212,7 +230,7 @@ class RadioPlayerEngine(
         fadeJob = scope.launch {
             val steps = 10
             for (i in 1..steps) {
-                val vol = baseVolume * (i.toFloat() / steps.toFloat())
+                val vol = effectiveLocalVolume(baseVolume * (i.toFloat() / steps.toFloat()))
                 runCatching { mp.setVolume(vol, vol) }
                 delay(45L)
             }
@@ -231,7 +249,7 @@ class RadioPlayerEngine(
             val steps = 8
             for (i in 1..steps) {
                 val t = i.toFloat() / steps.toFloat()
-                val vol = baseVolume + (target - baseVolume) * t
+                val vol = effectiveLocalVolume(baseVolume + (target - baseVolume) * t)
                 runCatching { mp.setVolume(vol, vol) }
                 delay(35L)
             }
@@ -250,7 +268,7 @@ class RadioPlayerEngine(
             val steps = 10
             for (i in 1..steps) {
                 val t = i.toFloat() / steps.toFloat()
-                val vol = start + (baseVolume - start) * t
+                val vol = effectiveLocalVolume(start + (baseVolume - start) * t)
                 runCatching { mp.setVolume(vol, vol) }
                 delay(40L)
             }

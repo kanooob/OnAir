@@ -280,6 +280,7 @@ fun GalaxieRadioApp(
                             StudioTab.REGLAGES -> SettingsScreen(
                                 state = state,
                                 onUpdateSettings = viewModel::updateSettings,
+                                onSendMetadataNow = viewModel::sendMetadataNow,
                                 onUpdateIcecastConfig = viewModel::updateIcecastConfig,
                                 onToggleIcecast = viewModel::toggleIcecastBroadcast,
                                 onUpdateLocalServerConfig = viewModel::updateLocalServerConfig,

@@ -110,19 +110,40 @@ fun StudioScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = state.icecastConfig.stationName.ifBlank { "Galaxie Radio" },
-                        style = MaterialTheme.typography.headlineMedium,
-                        color = StudioInk,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "Studio en direct · v${state.semVerInfo.versionName}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = StudioInkMuted
-                    )
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = StudioRackElevated,
+                        border = BorderStroke(1.dp, BroadcastCyan.copy(alpha = 0.45f)),
+                        modifier = Modifier.size(42.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                painter = painterResource(id = R.drawable.ic_onair_tower),
+                                contentDescription = "Logo OnAir",
+                                tint = BroadcastCyan,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = state.icecastConfig.stationName.ifBlank { "OnAir" },
+                            style = MaterialTheme.typography.headlineMedium,
+                            color = StudioInk,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "Studio en direct · v${state.semVerInfo.versionName}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = StudioInkMuted
+                        )
+                    }
                 }
                 OnAirBadge(
                     label = if (isLive) "EN DIRECT" else "PRÊT",
@@ -493,7 +514,7 @@ private fun NowPlayingCleanCard(
                             Icon(
                                 imageVector = if (np.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                                 contentDescription = if (np.isPlaying) "Pause" else "Lire",
-                                tint = Color(0xFF0A0C10),
+                                tint = StudioObsidian,
                                 modifier = Modifier.size(32.dp)
                             )
                         }

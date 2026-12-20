@@ -28,6 +28,7 @@ import com.example.model.TalkMode
 import com.example.model.TalkState
 import com.example.radio.AudioRoutingManager
 import com.example.radio.ExternalMediaBridge
+import com.example.radio.ExternalStreamPcmRelay
 import com.example.radio.FolderScanner
 import com.example.radio.LocalPcmDecoder
 import com.example.radio.MetadataFormatter
@@ -61,6 +62,32 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     private val localPcmDecoder = LocalPcmDecoder(appContext) { samples, count ->
         streamEngine.pushMusicPcmShorts(samples, count)
     }
+
+    private val externalStreamRelay = ExternalStreamPcmRelay(
+        onPcmFrame = { samples, count ->
+            streamEngine.pushMusicPcmShorts(samples, count)
+        },
+        onMetadataUpdate = { title, artist ->
+            viewModelScope.launch {
+                val state = _uiState.value
+                if (state.activeSource == AudioSourceType.EXTERNAL_STREAM) {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            nowPlaying = cur.nowPlaying.copy(
+                                title = title,
+                                artist = artist,
+                                trackId = "stream|$title|$artist"
+                            )
+                        )
+                    }
+                    refreshFormattedMetadata(forceSend = true)
+                }
+            }
+        },
+        onError = { msg ->
+            viewModelScope.launch { showBanner(msg) }
+        }
+    )
 
     private val playerEngine = RadioPlayerEngine(
         context = appContext,
@@ -114,6 +141,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         observeRouting()
         observeExternalMedia()
         observePlayerMedia()
+        observeExternalRelayState()
         observeMicTelemetry()
         observeStreamEngine()
         startMusicMeterTicker()
@@ -151,6 +179,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 val activeInfo = routingManager.getAudioDeviceInfo(activeId)
                 playerEngine.setPreferredOutputDevice(activeInfo)
+                externalStreamRelay.setPreferredOutputDevice(activeInfo)
             }
         }
     }
@@ -192,12 +221,10 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             playerEngine.nowPlaying.collect { info ->
                 val state = _uiState.value
-                if (state.activeSource != AudioSourceType.DEVICE_MEDIA) {
+                if (state.activeSource == AudioSourceType.LOCAL_FILES) {
                     _uiState.update { it.copy(nowPlaying = info) }
                     refreshFormattedMetadata(forceSend = false)
-                    if (state.activeSource == AudioSourceType.LOCAL_FILES) {
-                        localPcmDecoder.setPaused(!info.isPlaying)
-                    }
+                    localPcmDecoder.setPaused(!info.isPlaying)
                 }
 
                 if (state.activeSource == AudioSourceType.LOCAL_FILES &&
@@ -213,6 +240,27 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                         useFade = state.settings.duckingFadeEnabled,
                         voiceOver = false
                     )
+                }
+            }
+        }
+    }
+
+    private fun observeExternalRelayState() {
+        viewModelScope.launch {
+            externalStreamRelay.state.collect { relay ->
+                val state = _uiState.value
+                if (state.activeSource == AudioSourceType.EXTERNAL_STREAM) {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            nowPlaying = cur.nowPlaying.copy(
+                                isPlaying = relay.isPlaying,
+                                isBuffering = relay.isBuffering,
+                                sourceApp = if (relay.stationHeader.isNotBlank()) relay.stationHeader else "Relais Flux",
+                                title = relay.title.ifBlank { cur.nowPlaying.title },
+                                artist = relay.artist.ifBlank { cur.nowPlaying.artist }
+                            )
+                        )
+                    }
                 }
             }
         }
@@ -284,6 +332,19 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(telemetry = it.telemetry.copy(localServerIp = ip)) }
             }
         }
+        viewModelScope.launch {
+            streamEngine.metadataStatus.collect { meta ->
+                _uiState.update {
+                    it.copy(
+                        telemetry = it.telemetry.copy(
+                            metadataSendStatus = meta.status,
+                            metadataSendError = meta.isError,
+                            lastMetadataSentAt = meta.sentAt
+                        )
+                    )
+                }
+            }
+        }
     }
 
     private fun startMusicMeterTicker() {
@@ -322,7 +383,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         val formatted = MetadataFormatter.format(
             template = state.settings.metadataTemplate,
             nowPlaying = state.nowPlaying,
-            stationName = state.icecastConfig.stationName,
+            stationName = state.icecastConfig.stationName.ifBlank { state.localServerConfig.stationName },
             talkState = state.talkState,
             activeSource = state.activeSource
         )
@@ -330,15 +391,29 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
 
         val shouldSend = forceSend || formatted != lastMetadataSent
         if (shouldSend) {
-            lastMetadataSent = formatted
+            if (state.icecastConnection is ConnectionState.Live || state.localServerConnection is ConnectionState.Live) {
+                lastMetadataSent = formatted
+            }
             streamEngine.updateMetadata(
                 formatted = formatted,
                 title = state.nowPlaying.title,
                 artist = state.nowPlaying.artist,
                 isMicLive = state.talkState == TalkState.LIVE_MIC,
-                sendToIcecast = state.settings.autoUpdateStreamMetadata
+                sendToIcecast = state.settings.autoUpdateStreamMetadata,
+                forcePush = forceSend
             )
             updateForegroundServiceNotification()
+        }
+    }
+
+    fun sendMetadataNow() {
+        val state = _uiState.value
+        refreshFormattedMetadata(forceSend = true)
+        streamEngine.forceSendCurrentMetadata(sendToIcecast = state.settings.autoUpdateStreamMetadata)
+        if (state.icecastConnection is ConnectionState.Live || state.localServerConnection is ConnectionState.Live) {
+            showBanner("Envoi des métadonnées demandé…")
+        } else {
+            showBanner("Activez Icecast ou Wi-Fi local pour diffuser les métadonnées")
         }
     }
 
@@ -350,10 +425,17 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         micEngine.setMuted(m.micMuted || m.masterMuted)
         micEngine.setMonitorEnabled(state.settings.micMonitorEnabled)
 
+        val localOutOn = m.enabledOutputDeviceIds.isNotEmpty()
         val effVol = m.effectiveVolumeFor(state.activeSource)
+        playerEngine.setLocalOutputEnabled(localOutOn)
         playerEngine.setBaseVolume(effVol)
         localPcmDecoder.setVolume(
             if (state.isVoiceOverActive) effVol * state.settings.talkOverDuckVolume else effVol
+        )
+        externalStreamRelay.setLocalOutputEnabled(localOutOn)
+        externalStreamRelay.setVolume(effVol)
+        externalStreamRelay.setDuckMultiplier(
+            if (state.isVoiceOverActive) state.settings.talkOverDuckVolume else 1.0f
         )
     }
 
@@ -430,6 +512,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         val activeTarget = if (nextSet.contains(deviceId)) deviceId else nextSet.firstOrNull() ?: deviceId
         val info = routingManager.selectDevice(activeTarget)
         playerEngine.setPreferredOutputDevice(info)
+        externalStreamRelay.setPreferredOutputDevice(info)
         updateMixer { it.copy(enabledOutputDeviceIds = nextSet) }
         val name = _uiState.value.outputDevices.firstOrNull { it.id == deviceId }?.name ?: "Sortie audio"
         val verb = if (nextSet.contains(deviceId)) "activée" else "désactivée"
@@ -509,6 +592,8 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         if (source == AudioSourceType.DEVICE_MEDIA) {
             playerEngine.stop()
             localPcmDecoder.stop()
+            externalStreamRelay.stop()
+            streamEngine.clearMusicBuffer()
             _uiState.update {
                 it.copy(
                     activeSource = source,
@@ -517,7 +602,12 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
         } else {
-            if (source == AudioSourceType.EXTERNAL_STREAM) localPcmDecoder.stop()
+            if (source == AudioSourceType.EXTERNAL_STREAM) {
+                playerEngine.stop()
+                localPcmDecoder.stop()
+            } else {
+                externalStreamRelay.stop()
+            }
             _uiState.update {
                 it.copy(
                     activeSource = source,
@@ -656,10 +746,21 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
             micEngine.stop()
             _uiState.update { it.copy(talkState = TalkState.IDLE, isVoiceOverActive = false) }
         }
+        externalStreamRelay.stop()
+        streamEngine.clearMusicBuffer()
         _uiState.update {
             it.copy(
                 activeSource = AudioSourceType.LOCAL_FILES,
                 currentLocalIndex = index,
+                nowPlaying = it.nowPlaying.copy(
+                    title = track.title,
+                    artist = track.artist,
+                    album = track.album,
+                    sourceApp = "Fichier local",
+                    sourceType = AudioSourceType.LOCAL_FILES,
+                    trackId = track.id,
+                    isBuffering = true
+                ),
                 mixer = it.mixer.copy(enabledMusicSources = it.mixer.enabledMusicSources + AudioSourceType.LOCAL_FILES)
             )
         }
@@ -695,7 +796,10 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     fun removeExternalStream(streamId: String) {
         val updated = _uiState.value.savedStreams.filterNot { it.id == streamId }
         val stopCurrent = _uiState.value.currentStreamId == streamId
-        if (stopCurrent) playerEngine.stop()
+        if (stopCurrent) {
+            externalStreamRelay.stop()
+            playerEngine.stop()
+        }
         _uiState.update {
             it.copy(savedStreams = updated, currentStreamId = if (stopCurrent) null else it.currentStreamId)
         }
@@ -707,16 +811,31 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
             micEngine.stop()
         }
         localPcmDecoder.stop()
+        playerEngine.stop()
+        streamEngine.clearMusicBuffer()
         _uiState.update {
             it.copy(
                 activeSource = AudioSourceType.EXTERNAL_STREAM,
                 currentStreamId = stream.id,
                 talkState = if (it.isVoiceOverActive) TalkState.LIVE_MIC else TalkState.IDLE,
+                nowPlaying = it.nowPlaying.copy(
+                    title = stream.title,
+                    artist = stream.artist,
+                    album = "En direct",
+                    sourceApp = "Relais Flux",
+                    durationMs = 0L,
+                    positionMs = 0L,
+                    isPlaying = false,
+                    isBuffering = true,
+                    sourceType = AudioSourceType.EXTERNAL_STREAM,
+                    artworkBitmap = null,
+                    trackId = stream.id
+                ),
                 mixer = it.mixer.copy(enabledMusicSources = it.mixer.enabledMusicSources + AudioSourceType.EXTERNAL_STREAM)
             )
         }
         applyMixerToEngines()
-        playerEngine.playTrack(stream)
+        externalStreamRelay.start(stream.uriString, stream.title, stream.artist)
         viewModelScope.launch { repository.saveLastSource(AudioSourceType.EXTERNAL_STREAM) }
         refreshFormattedMetadata(forceSend = true)
         updateForegroundServiceNotification()
@@ -737,10 +856,13 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             AudioSourceType.EXTERNAL_STREAM -> {
-                if (state.currentStreamId == null && state.savedStreams.isNotEmpty()) {
-                    playExternalStream(state.savedStreams.first())
+                val relay = externalStreamRelay.state.value
+                if (!relay.isActive) {
+                    val target = state.savedStreams.firstOrNull { it.id == state.currentStreamId }
+                        ?: state.savedStreams.firstOrNull()
+                    if (target != null) playExternalStream(target)
                 } else {
-                    playerEngine.togglePlayPause()
+                    externalStreamRelay.setPaused(relay.isPlaying)
                 }
             }
         }
@@ -917,15 +1039,20 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         if (voiceOver) {
-            if (state.activeSource != AudioSourceType.DEVICE_MEDIA) {
+            if (state.activeSource == AudioSourceType.LOCAL_FILES) {
                 playerEngine.duckForVoiceOver(state.settings.talkOverDuckVolume)
                 localPcmDecoder.setVolume(
                     state.mixer.effectiveVolumeFor(state.activeSource) * state.settings.talkOverDuckVolume
                 )
+            } else if (state.activeSource == AudioSourceType.EXTERNAL_STREAM) {
+                externalStreamRelay.setDuckMultiplier(state.settings.talkOverDuckVolume)
             }
             startMicBlock()
         } else if (pauseExternal) {
             ExternalMediaBridge.pauseExternal()
+            startMicBlock()
+        } else if (state.activeSource == AudioSourceType.EXTERNAL_STREAM) {
+            externalStreamRelay.setPaused(true)
             startMicBlock()
         } else {
             localPcmDecoder.setPaused(true)
@@ -943,8 +1070,10 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
 
         if (wasVoiceOver) {
             viewModelScope.launch {
-                if (state.activeSource != AudioSourceType.DEVICE_MEDIA) {
+                if (state.activeSource == AudioSourceType.LOCAL_FILES) {
                     playerEngine.unduckAfterVoiceOver(state.settings.talkOverDuckVolume)
+                } else if (state.activeSource == AudioSourceType.EXTERNAL_STREAM) {
+                    externalStreamRelay.setDuckMultiplier(1.0f)
                 }
                 _uiState.update { it.copy(talkState = TalkState.IDLE, isVoiceOverActive = false) }
                 applyMixerToEngines()
@@ -978,7 +1107,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 AudioSourceType.EXTERNAL_STREAM -> {
-                    playerEngine.resumeAfterMicrophone(fade = current.settings.duckingFadeEnabled)
+                    externalStreamRelay.setPaused(false)
                 }
             }
 
@@ -1031,6 +1160,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     fun stopAllBroadcast() {
         micEngine.stop()
         localPcmDecoder.stop()
+        externalStreamRelay.stop()
         playerEngine.stop()
         streamEngine.stopAll()
         abandonAudioFocus()
@@ -1071,7 +1201,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         }
         RadioBroadcastService.startOrUpdate(
             context = appContext,
-            title = "Galaxie Radio — EN DIRECT",
+            title = "OnAir — EN DIRECT",
             subtitle = subtitle,
             micActive = state.talkState == TalkState.LIVE_MIC && state.hasMicPermission
         )
@@ -1122,6 +1252,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         bannerJob?.cancel()
         micEngine.stop()
         localPcmDecoder.stop()
+        externalStreamRelay.stop()
         playerEngine.release()
         streamEngine.stopAll()
         routingManager.stop()

@@ -83,22 +83,22 @@ class RadioPreferencesRepository(private val context: Context) {
 
     val stateFlow: Flow<PersistedRadioState> = context.radioDataStore.data.map { prefs ->
         val icecast = IcecastConfig(
-            host = prefs[Keys.ICE_HOST] ?: "stream.galaxie-radio.fr",
+            host = prefs[Keys.ICE_HOST] ?: "stream.onair.radio",
             port = prefs[Keys.ICE_PORT] ?: 8000,
             mountPoint = prefs[Keys.ICE_MOUNT] ?: "/live",
             username = prefs[Keys.ICE_USER] ?: "source",
             password = prefs[Keys.ICE_PASS] ?: "",
             bitrateKbps = prefs[Keys.ICE_BITRATE] ?: 128,
-            stationName = prefs[Keys.ICE_NAME] ?: "Galaxie Radio",
+            stationName = prefs[Keys.ICE_NAME] ?: "OnAir",
             stationGenre = prefs[Keys.ICE_GENRE] ?: "Hits / Electro / Live",
-            stationDescription = prefs[Keys.ICE_DESC] ?: "Diffusion en direct depuis Galaxie Radio Mobile",
+            stationDescription = prefs[Keys.ICE_DESC] ?: "Diffusion en direct depuis OnAir Mobile",
             isPublic = prefs[Keys.ICE_PUBLIC] ?: false,
             useSsl = prefs[Keys.ICE_SSL] ?: false
         )
 
         val localServer = LocalServerConfig(
             port = prefs[Keys.LOCAL_PORT] ?: 8080,
-            stationName = prefs[Keys.LOCAL_NAME] ?: "Galaxie Radio Local"
+            stationName = prefs[Keys.LOCAL_NAME] ?: "OnAir Local"
         )
 
         val settings = RadioSettings(

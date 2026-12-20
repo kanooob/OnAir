@@ -44,7 +44,7 @@ object MetadataFormatter {
         }
         val effectiveArtist = when {
             talkState == TalkState.LIVE_MIC && !nowPlaying.isPlaying -> stationName.ifBlank { "Animateur" }
-            else -> nowPlaying.artist.ifBlank { stationName.ifBlank { "Galaxie Radio" } }
+            else -> nowPlaying.artist.ifBlank { stationName.ifBlank { "OnAir" } }
         }
         val sourceLabel = if (talkState == TalkState.LIVE_MIC && !nowPlaying.isPlaying) {
             "Micro"
@@ -58,7 +58,7 @@ object MetadataFormatter {
             .replace("{album}", nowPlaying.album.ifBlank { "" }, ignoreCase = true)
             .replace("{heure}", timeStr, ignoreCase = true)
             .replace("{date}", dateStr, ignoreCase = true)
-            .replace("{radio}", stationName.ifBlank { "Galaxie Radio" }, ignoreCase = true)
+            .replace("{radio}", stationName.ifBlank { "OnAir" }, ignoreCase = true)
             .replace("{source}", sourceLabel, ignoreCase = true)
             .replace(Regex("\\s{2,}"), " ")
             .trim()

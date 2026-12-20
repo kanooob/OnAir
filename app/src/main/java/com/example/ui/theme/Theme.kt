@@ -11,15 +11,15 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 
-private val GalaxieDarkColorScheme = darkColorScheme(
-    primary = OnAirCrimson,
-    onPrimary = StudioInk,
-    primaryContainer = OnAirCrimsonDim,
-    onPrimaryContainer = OnAirCrimsonGlow,
-    secondary = BroadcastCyan,
+private val OnAirDarkColorScheme = darkColorScheme(
+    primary = OnAirOlive,
+    onPrimary = StudioObsidian,
+    primaryContainer = OnAirOliveDim,
+    onPrimaryContainer = OnAirOliveGlow,
+    secondary = OnAirOliveGlow,
     onSecondary = StudioObsidian,
-    secondaryContainer = BroadcastCyanDim,
-    onSecondaryContainer = BroadcastCyan,
+    secondaryContainer = OnAirOliveDim,
+    onSecondaryContainer = OnAirOliveGlow,
     tertiary = CueAmber,
     onTertiary = StudioObsidian,
     tertiaryContainer = CueAmberDim,
@@ -63,7 +63,7 @@ fun GalaxieRadioTheme(
     }
 
     MaterialTheme(
-        colorScheme = GalaxieDarkColorScheme,
+        colorScheme = OnAirDarkColorScheme,
         typography = Typography,
         shapes = GalaxieShapes,
         content = content

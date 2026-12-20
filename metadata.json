@@ -1,6 +1,6 @@
 {
-  "name": "Galaxie Radio",
-  "description": "Studio de diffusion radio mobile : webradio Icecast/locale, sortie Bluetooth ou filaire, lecture des fichiers/flux/musique de l'appareil et prise de parole programmée à la fin du titre.",
+  "name": "OnAir",
+  "description": "Studio de diffusion radio mobile OnAir : webradio Icecast/Wi-Fi local, relais PCM des flux externes avec métadonnées ICY, sortie Bluetooth/filaire, fichiers locaux et prise de parole en direct.",
   "requestFramePermissions": ["microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

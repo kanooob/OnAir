@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Galaxie Radio</string>
+    <string name="app_name">OnAir</string>
     <string name="notif_channel_broadcast">Diffusion en direct</string>
     <string name="notif_channel_broadcast_desc">Maintient la diffusion radio et le microphone actifs en arrière-plan</string>
-    <string name="notif_title_on_air">Galaxie Radio — EN DIRECT</string>
+    <string name="notif_title_on_air">OnAir — EN DIRECT</string>
     <string name="notif_action_stop">Arrêter</string>
-    <string name="notif_listener_label">Détection musique Galaxie Radio</string>
+    <string name="notif_listener_label">Détection musique OnAir</string>
     <string name="nav_studio">Studio</string>
     <string name="nav_sources">Mixeur</string>
     <string name="nav_diffusion">Musique</string>

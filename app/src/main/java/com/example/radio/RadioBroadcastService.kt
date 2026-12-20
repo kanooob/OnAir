@@ -127,7 +127,7 @@ class RadioBroadcastService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setSmallIcon(R.drawable.ic_onair_tower)
             .setContentTitle(title)
             .setContentText(subtitle)
             .setOngoing(true)

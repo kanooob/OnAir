@@ -87,6 +87,7 @@ import kotlin.math.roundToInt
 fun SettingsScreen(
     state: RadioUiState,
     onUpdateSettings: (RadioSettings) -> Unit,
+    onSendMetadataNow: () -> Unit,
     onUpdateIcecastConfig: (IcecastConfig) -> Unit,
     onToggleIcecast: () -> Unit,
     onUpdateLocalServerConfig: (LocalServerConfig) -> Unit,
@@ -120,7 +121,7 @@ fun SettingsScreen(
 
     val parts = semVer.versionName.split(".")
     val major = parts.getOrNull(0) ?: "1"
-    val minor = parts.getOrNull(1) ?: "2"
+    val minor = parts.getOrNull(1) ?: "3"
     val patch = parts.getOrNull(2) ?: "0"
 
     LazyColumn(
@@ -213,13 +214,25 @@ fun SettingsScreen(
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = StudioRackElevated,
-                    border = BorderStroke(1.dp, StudioHairline),
+                    border = BorderStroke(
+                        1.dp,
+                        if (state.telemetry.metadataSendError) OnAirCrimson.copy(alpha = 0.6f) else StudioHairline
+                    ),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.padding(12.dp)) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
                         Text("Aperçu en direct", style = MaterialTheme.typography.labelSmall, color = StudioInkSubtle)
-                        Spacer(modifier = Modifier.height(4.dp))
                         Text(previewText, style = MaterialTheme.typography.bodyMedium, color = SignalEmerald)
+                        Spacer(modifier = Modifier.height(4.dp))
+                        val sentSuffix = if (state.telemetry.lastMetadataSentAt.isNotBlank()) " · ${state.telemetry.lastMetadataSentAt}" else ""
+                        Text(
+                            text = "Statut d'envoi : ${state.telemetry.metadataSendStatus}$sentSuffix",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (state.telemetry.metadataSendError) OnAirCrimson else BroadcastCyan
+                        )
                     }
                 }
 
@@ -228,6 +241,21 @@ fun SettingsScreen(
                     checked = s.autoUpdateStreamMetadata,
                     onCheckedChange = { onUpdateSettings(s.copy(autoUpdateStreamMetadata = it)) }
                 )
+
+                Button(
+                    onClick = onSendMetadataNow,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = BroadcastCyan,
+                        contentColor = StudioObsidian
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("send_metadata_now_button")
+                ) {
+                    Text("Envoyer les métadonnées maintenant")
+                }
             }
         }
 
@@ -379,7 +407,7 @@ fun SettingsScreen(
                                 mountPoint = mount.trim().ifBlank { "/live" },
                                 username = username.trim().ifBlank { "source" },
                                 password = password,
-                                stationName = stationName.trim().ifBlank { "Galaxie Radio" }
+                                stationName = stationName.trim().ifBlank { "OnAir" }
                             )
                         )
                         onToggleIcecast()

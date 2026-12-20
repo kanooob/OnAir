@@ -164,15 +164,15 @@ data class NowPlayingInfo(
 
 @Immutable
 data class IcecastConfig(
-    val host: String = "stream.galaxie-radio.fr",
+    val host: String = "stream.onair.radio",
     val port: Int = 8000,
     val mountPoint: String = "/live",
     val username: String = "source",
     val password: String = "",
     val bitrateKbps: Int = 128,
-    val stationName: String = "Galaxie Radio",
+    val stationName: String = "OnAir",
     val stationGenre: String = "Hits / Electro / Live",
-    val stationDescription: String = "Diffusion en direct depuis Galaxie Radio Mobile",
+    val stationDescription: String = "Diffusion en direct depuis OnAir Mobile",
     val isPublic: Boolean = false,
     val useSsl: Boolean = false
 )
@@ -180,7 +180,7 @@ data class IcecastConfig(
 @Immutable
 data class LocalServerConfig(
     val port: Int = 8080,
-    val stationName: String = "Galaxie Radio Local"
+    val stationName: String = "OnAir Local"
 )
 
 @Immutable
@@ -207,7 +207,10 @@ data class BroadcastTelemetry(
     val micElapsedMs: Long = 0L,
     val localServerIp: String? = null,
     val streamLog: String = "Prêt à diffuser",
-    val formattedMetadata: String = "Galaxie Radio"
+    val formattedMetadata: String = "OnAir",
+    val metadataSendStatus: String = "En attente de diffusion",
+    val metadataSendError: Boolean = false,
+    val lastMetadataSentAt: String = ""
 )
 
 @Immutable
@@ -265,13 +268,26 @@ data class RadioUiState(
 )
 
 fun defaultSemVerInfo(): SemVerEvaluation = SemVerEvaluation(
-    versionName = "1.2.0",
-    versionCode = 3,
+    versionName = "1.3.0",
+    versionCode = 4,
     appId = "fr.galaxie.radio",
-    majorJustification = "1 — Architecture stable et rétrocompatible (vos réglages, playlists et serveurs sont conservés).",
-    minorJustification = "2 — Voice-Over (parler sur la musique), correction majeure du flux Wi-Fi local avec mixage PCM temps réel, import récursif de dossiers/sous-dossiers et métadonnées personnalisées à variables.",
-    patchJustification = "0 — Livraison groupée propre sans correctif isolé.",
+    majorJustification = "1 — Données, playlists et réglages Icecast/Wi-Fi 100 % rétrocompatibles (même identifiant d'application).",
+    minorJustification = "3 — Identité OnAir (#8C935D) avec icône tour radio adaptative, relais PCM temps réel des flux externes vers la radio (avec lecture des métadonnées ICY entrantes) et envoi des métadonnées ICY en ligne sur le flux Wi-Fi local.",
+    patchJustification = "0 — Livraison groupée intégrant aussi les correctifs de l'envoi Icecast2 (en-têtes Host:port, encodage %20, lecture de réponse HTTP et diagnostic d'envoi).",
     changelog = listOf(
+        SemVerChange(
+            version = "1.3.0",
+            date = "Déc. 2026",
+            typeLabel = "ONAIR & FIX FLUX / MÉTADONNÉES",
+            summary = "Identité OnAir, relais audio des flux vers la radio & métadonnées ICY/Icecast réparées",
+            details = listOf(
+                "Relais flux externes corrigé : décodage HTTP/HTTPS en temps réel vers le mixeur radio (Icecast & Wi-Fi local) au lieu de la seule sortie du téléphone",
+                "Lecture automatique des titres en direct (StreamTitle ICY) depuis le flux externe relayé",
+                "Métadonnées Icecast2 réparées : en-têtes Host:port et User-Agent, encodage URL %20, lecture de la réponse serveur, envoi dès la connexion et statut de livraison visible",
+                "Métadonnées ICY en ligne (icy-metaint) ajoutées sur le serveur Wi-Fi local pour les lecteurs radio (VLC, Winamp, etc.)",
+                "Nouvelle identité visuelle OnAir, couleur principale #8C935D et icône adaptative tour radio sur fond sombre"
+            )
+        ),
         SemVerChange(
             version = "1.2.0",
             date = "Déc. 2026",

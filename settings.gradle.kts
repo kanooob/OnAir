@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "Galaxie Radio"
+rootProject.name = "OnAir"
 
 include(":app")

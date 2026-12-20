@@ -77,10 +77,10 @@ class LocalPcmDecoder(
 
             extractor.selectTrack(audioTrackIndex)
             val mime = format.getString(MediaFormat.KEY_MIME) ?: return
-            val srcSampleRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+            var srcSampleRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                 format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             } else 44100
-            val srcChannels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+            var srcChannels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
                 format.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
             } else 2
 
@@ -92,7 +92,6 @@ class LocalPcmDecoder(
             var inputDone = false
             var outputDone = false
             val targetRate = 44100
-            val step = srcSampleRate.toDouble() / targetRate.toDouble()
             var fracIndex = 0.0
 
             // Throttle decoder to roughly real-time so we don't flood the stream buffer
@@ -126,7 +125,15 @@ class LocalPcmDecoder(
                 }
 
                 val outIdx = codec.dequeueOutputBuffer(bufferInfo, 10_000L)
-                if (outIdx >= 0) {
+                if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    val newFmt = codec.outputFormat
+                    if (newFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                        srcSampleRate = newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
+                    }
+                    if (newFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                        srcChannels = newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+                    }
+                } else if (outIdx >= 0) {
                     val outBuf = codec.getOutputBuffer(outIdx)
                     if (outBuf != null && bufferInfo.size > 0) {
                         outBuf.order(ByteOrder.LITTLE_ENDIAN)
@@ -145,6 +152,7 @@ class LocalPcmDecoder(
                                 monoSrc[f] = (sum / srcChannels).toShort()
                             }
 
+                            val step = srcSampleRate.toDouble() / targetRate.toDouble()
                             val estimatedOut = ((frameCount / step).toInt() + 2).coerceAtLeast(1)
                             val resampled = ShortArray(estimatedOut)
                             var outCount = 0

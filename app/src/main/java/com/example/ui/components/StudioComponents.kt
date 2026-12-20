@@ -572,7 +572,7 @@ fun TalkControlHeroCard(
                                 TalkState.RESUMING -> SignalEmeraldDim
                             },
                             contentColor = when (talkState) {
-                                TalkState.ARMED_END_OF_TRACK, TalkState.LIVE_MIC -> Color(0xFF0A0C10)
+                                TalkState.ARMED_END_OF_TRACK, TalkState.LIVE_MIC -> com.example.ui.theme.StudioObsidian
                                 else -> StudioInk
                             }
                         ),
