@@ -1,13 +1,18 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -19,27 +24,20 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.BluetoothAudio
 import androidx.compose.material.icons.filled.CellTower
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.NotificationsActive
-import androidx.compose.material.icons.filled.Subtitles
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
-import androidx.compose.material.icons.filled.Wifi
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material.icons.filled.Radio
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -54,24 +52,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.model.ConnectionState
 import com.example.model.IcecastConfig
 import com.example.model.LocalServerConfig
 import com.example.model.RadioSettings
 import com.example.model.RadioUiState
-import com.example.radio.MetadataFormatter
+import com.example.model.SettingsSection
 import com.example.ui.theme.BroadcastCyan
 import com.example.ui.theme.BroadcastCyanDim
 import com.example.ui.theme.CueAmber
 import com.example.ui.theme.OnAirCrimson
 import com.example.ui.theme.SignalEmerald
+import com.example.ui.theme.SignalEmeraldDim
 import com.example.ui.theme.StudioHairline
 import com.example.ui.theme.StudioHairlineSoft
 import com.example.ui.theme.StudioInk
@@ -82,10 +79,12 @@ import com.example.ui.theme.StudioRack
 import com.example.ui.theme.StudioRackElevated
 import kotlin.math.roundToInt
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     state: RadioUiState,
+    currentSection: SettingsSection,
+    onSelectSection: (SettingsSection) -> Unit,
+    onUpdateRadioIdentity: (name: String, genre: String, description: String) -> Unit,
     onUpdateSettings: (RadioSettings) -> Unit,
     onSendMetadataNow: () -> Unit,
     onUpdateIcecastConfig: (IcecastConfig) -> Unit,
@@ -93,391 +92,201 @@ fun SettingsScreen(
     onUpdateLocalServerConfig: (LocalServerConfig) -> Unit,
     onToggleLocalServer: () -> Unit,
     onOpenLocalStreamBrowser: () -> Unit,
+    onSelectMicInput: (Int) -> Unit,
+    onSetPhoneOutputEnabled: (Boolean) -> Unit,
+    onToggleOutputDevice: (Int) -> Unit,
+    onRefreshDevices: () -> Unit,
+    onOpenBluetoothSettings: () -> Unit,
+    onOpenSoundSettings: () -> Unit,
     onRequestMicPermission: () -> Unit,
     onRequestBluetoothPermission: () -> Unit,
-    onOpenNotificationSettings: () -> Unit,
     onNotify: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val s = state.settings
+    AnimatedContent(
+        targetState = currentSection,
+        transitionSpec = {
+            if (targetState == SettingsSection.HOME) {
+                (slideInHorizontally { -it / 4 } + fadeIn()) togetherWith
+                    (slideOutHorizontally { it / 4 } + fadeOut())
+            } else {
+                (slideInHorizontally { it / 4 } + fadeIn()) togetherWith
+                    (slideOutHorizontally { -it / 4 } + fadeOut())
+            }
+        },
+        label = "settings_navigation",
+        modifier = modifier.fillMaxSize()
+    ) { section ->
+        when (section) {
+            SettingsSection.HOME -> SettingsHomeMenu(
+                state = state,
+                onSelectSection = onSelectSection,
+                onRequestMicPermission = onRequestMicPermission,
+                onRequestBluetoothPermission = onRequestBluetoothPermission
+            )
+
+            SettingsSection.IDENTITY -> SettingsSubPageContainer(
+                title = section.title,
+                subtitle = "Nom, genre, description et métadonnées envoyées.",
+                onBack = { onSelectSection(SettingsSection.HOME) }
+            ) {
+                SettingsIdentityContent(
+                    state = state,
+                    onUpdateRadioIdentity = onUpdateRadioIdentity,
+                    onUpdateSettings = onUpdateSettings,
+                    onSendMetadataNow = onSendMetadataNow
+                )
+            }
+
+            SettingsSection.BROADCAST -> SettingsSubPageContainer(
+                title = section.title,
+                subtitle = "Réseau local, serveur webradio et sortie du téléphone.",
+                onBack = { onSelectSection(SettingsSection.HOME) }
+            ) {
+                SettingsBroadcastContent(
+                    state = state,
+                    onEditIdentity = { onSelectSection(SettingsSection.IDENTITY) },
+                    onUpdateSettings = onUpdateSettings,
+                    onUpdateIcecastConfig = onUpdateIcecastConfig,
+                    onToggleIcecast = onToggleIcecast,
+                    onUpdateLocalServerConfig = onUpdateLocalServerConfig,
+                    onToggleLocalServer = onToggleLocalServer,
+                    onOpenLocalStreamBrowser = onOpenLocalStreamBrowser,
+                    onSetPhoneOutputEnabled = onSetPhoneOutputEnabled,
+                    onToggleOutputDevice = onToggleOutputDevice,
+                    onRefreshDevices = onRefreshDevices,
+                    onOpenBluetoothSettings = onOpenBluetoothSettings,
+                    onOpenSoundSettings = onOpenSoundSettings,
+                    onNotify = onNotify
+                )
+            }
+
+            SettingsSection.MICROPHONE -> SettingsSubPageContainer(
+                title = section.title,
+                subtitle = "Entrée micro, Voice-Over et comportement en direct.",
+                onBack = { onSelectSection(SettingsSection.HOME) }
+            ) {
+                SettingsMicrophoneContent(
+                    state = state,
+                    onSelectMicInput = onSelectMicInput,
+                    onRefreshDevices = onRefreshDevices,
+                    onUpdateSettings = onUpdateSettings,
+                    onRequestMicPermission = onRequestMicPermission
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsHomeMenu(
+    state: RadioUiState,
+    onSelectSection: (SettingsSection) -> Unit,
+    onRequestMicPermission: () -> Unit,
+    onRequestBluetoothPermission: () -> Unit
+) {
+    var expandSemVer by remember { mutableStateOf(false) }
     val semVer = state.semVerInfo
-    val clipboard = LocalClipboardManager.current
-
-    var expandMetadata by remember { mutableStateOf(true) }
-    var expandIcecast by remember { mutableStateOf(false) }
-    var expandWifi by remember { mutableStateOf(false) }
-    var expandAudio by remember { mutableStateOf(true) }
-    var expandSemVer by remember { mutableStateOf(true) }
-
-    var metadataTemplate by remember(s.metadataTemplate) { mutableStateOf(s.metadataTemplate) }
-    var host by remember(state.icecastConfig.host) { mutableStateOf(state.icecastConfig.host) }
-    var portText by remember(state.icecastConfig.port) { mutableStateOf(state.icecastConfig.port.toString()) }
-    var mount by remember(state.icecastConfig.mountPoint) { mutableStateOf(state.icecastConfig.mountPoint) }
-    var username by remember(state.icecastConfig.username) { mutableStateOf(state.icecastConfig.username) }
-    var password by remember(state.icecastConfig.password) { mutableStateOf(state.icecastConfig.password) }
-    var stationName by remember(state.icecastConfig.stationName) { mutableStateOf(state.icecastConfig.stationName) }
-    var showPassword by remember { mutableStateOf(false) }
-    var localPortText by remember(state.localServerConfig.port) { mutableStateOf(state.localServerConfig.port.toString()) }
-
     val parts = semVer.versionName.split(".")
     val major = parts.getOrNull(0) ?: "1"
-    val minor = parts.getOrNull(1) ?: "3"
+    val minor = parts.getOrNull(1) ?: "4"
     val patch = parts.getOrNull(2) ?: "0"
 
+    val localLive = state.localServerConnection is ConnectionState.Live
+    val iceLive = state.icecastConnection is ConnectionState.Live
+    val activeOutputName = if (!state.settings.phoneOutputEnabled) {
+        "Son tel coupé"
+    } else {
+        state.outputDevices
+            .firstOrNull { state.mixer.enabledOutputDeviceIds.contains(it.id) }
+            ?.name ?: "Sortie auto"
+    }
+    val activeMicName = state.inputDevices
+        .firstOrNull { it.id == state.mixer.selectedMicInputId }
+        ?.name ?: "Micro par défaut"
+
+    val identitySummary = buildString {
+        append(state.icecastConfig.stationName.ifBlank { "OnAir" })
+        if (state.icecastConfig.stationGenre.isNotBlank()) {
+            append(" · ")
+            append(state.icecastConfig.stationGenre)
+        }
+    }
+    val broadcastSummary = buildString {
+        val targets = buildList {
+            if (state.settings.broadcastLocalWifiEnabled) add("Wi-Fi")
+            if (state.settings.broadcastIcecastEnabled) add("Webradio")
+        }
+        if (targets.isNotEmpty()) {
+            append(targets.joinToString(" + "))
+            append(" · ")
+        } else {
+            append("Aucune cible · ")
+        }
+        append(activeOutputName)
+    }
+    val micSummary = if (!state.hasMicPermission) {
+        "Autorisation micro à activer"
+    } else {
+        "$activeMicName · Voice-Over ${(state.settings.talkOverDuckVolume * 100).roundToInt()} %"
+    }
+
     LazyColumn(
-        modifier = modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
             Column {
                 Text("Réglages", style = MaterialTheme.typography.headlineMedium, color = StudioInk)
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    "Personnalisez les métadonnées du flux, vos serveurs, le Voice-Over et la version SemVer.",
+                    "Choisissez une catégorie pour configurer votre station.",
                     style = MaterialTheme.typography.bodySmall,
                     color = StudioInkMuted
                 )
             }
         }
 
-        // Custom Stream Metadata Template Editor
         item {
-            val previewText = MetadataFormatter.format(
-                template = metadataTemplate,
-                nowPlaying = state.nowPlaying,
-                stationName = state.icecastConfig.stationName,
-                talkState = state.talkState,
-                activeSource = state.activeSource
+            SettingsMenuCard(
+                title = "Identité de la radio",
+                subtitle = identitySummary,
+                icon = Icons.Filled.Radio,
+                accent = BroadcastCyan,
+                onClick = { onSelectSection(SettingsSection.IDENTITY) },
+                testTag = "settings_menu_identity"
             )
-            ExpandableSectionCard(
-                title = "Métadonnées du flux",
-                subtitle = previewText,
-                icon = Icons.Filled.Subtitles,
-                accent = BroadcastCyan,
-                expanded = expandMetadata,
-                onToggle = { expandMetadata = !expandMetadata }
-            ) {
-                Text(
-                    text = "Tapez votre texte libre et insérez les variables ci-dessous :",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = StudioInkMuted
-                )
-                OutlinedTextField(
-                    value = metadataTemplate,
-                    onValueChange = {
-                        metadataTemplate = it
-                        onUpdateSettings(s.copy(metadataTemplate = it))
-                    },
-                    label = { Text("Modèle de métadonnées") },
-                    placeholder = { Text(MetadataFormatter.DEFAULT_TEMPLATE) },
-                    colors = studioTextFieldColors(),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("metadata_template_input")
-                )
-
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    MetadataFormatter.AVAILABLE_VARIABLES.forEach { (token, label) ->
-                        Surface(
-                            shape = RoundedCornerShape(99.dp),
-                            color = BroadcastCyanDim.copy(alpha = 0.7f),
-                            border = BorderStroke(1.dp, BroadcastCyan.copy(alpha = 0.5f)),
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .clip(RoundedCornerShape(99.dp))
-                                .clickable {
-                                    val separator = if (metadataTemplate.isBlank() || metadataTemplate.endsWith(" ")) "" else " "
-                                    val updated = "$metadataTemplate$separator$token"
-                                    metadataTemplate = updated
-                                    onUpdateSettings(s.copy(metadataTemplate = updated))
-                                }
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "+ $label ($token)",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = BroadcastCyan
-                                )
-                            }
-                        }
-                    }
-                }
-
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = StudioRackElevated,
-                    border = BorderStroke(
-                        1.dp,
-                        if (state.telemetry.metadataSendError) OnAirCrimson.copy(alpha = 0.6f) else StudioHairline
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Text("Aperçu en direct", style = MaterialTheme.typography.labelSmall, color = StudioInkSubtle)
-                        Text(previewText, style = MaterialTheme.typography.bodyMedium, color = SignalEmerald)
-                        Spacer(modifier = Modifier.height(4.dp))
-                        val sentSuffix = if (state.telemetry.lastMetadataSentAt.isNotBlank()) " · ${state.telemetry.lastMetadataSentAt}" else ""
-                        Text(
-                            text = "Statut d'envoi : ${state.telemetry.metadataSendStatus}$sentSuffix",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (state.telemetry.metadataSendError) OnAirCrimson else BroadcastCyan
-                        )
-                    }
-                }
-
-                ToggleSettingRow(
-                    title = "Envoyer automatiquement à Icecast",
-                    checked = s.autoUpdateStreamMetadata,
-                    onCheckedChange = { onUpdateSettings(s.copy(autoUpdateStreamMetadata = it)) }
-                )
-
-                Button(
-                    onClick = onSendMetadataNow,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = BroadcastCyan,
-                        contentColor = StudioObsidian
-                    ),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .testTag("send_metadata_now_button")
-                ) {
-                    Text("Envoyer les métadonnées maintenant")
-                }
-            }
         }
 
-        // Collapsible Wi-Fi local server
         item {
-            val localLive = state.localServerConnection is ConnectionState.Live
-            val localUrl = "http://${state.telemetry.localServerIp ?: "127.0.0.1"}:${localPortText.toIntOrNull() ?: 8080}"
-            ExpandableSectionCard(
-                title = "Serveur Wi-Fi local",
-                subtitle = if (localLive) "$localUrl" else "Port ${localPortText.ifBlank { "8080" }}",
-                icon = Icons.Filled.Wifi,
-                accent = SignalEmerald,
-                expanded = expandWifi,
-                onToggle = { expandWifi = !expandWifi }
-            ) {
-                OutlinedTextField(
-                    value = localPortText,
-                    onValueChange = {
-                        localPortText = it.filter(Char::isDigit)
-                        it.toIntOrNull()?.let { p ->
-                            onUpdateLocalServerConfig(state.localServerConfig.copy(port = p.coerceIn(1024, 65535)))
-                        }
-                    },
-                    label = { Text("Port local") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    singleLine = true,
-                    colors = studioTextFieldColors(),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                if (localLive) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(localUrl, style = MaterialTheme.typography.labelMedium, color = SignalEmerald)
-                            Text("Test local : http://127.0.0.1:${localPortText.ifBlank { "8080" }}", style = MaterialTheme.typography.bodySmall, color = StudioInkSubtle)
-                        }
-                        IconButton(onClick = {
-                            clipboard.setText(AnnotatedString(localUrl))
-                            onNotify("Lien copié : $localUrl")
-                        }) {
-                            Icon(Icons.Filled.ContentCopy, contentDescription = "Copier", tint = SignalEmerald)
-                        }
-                    }
-                    OutlinedButton(
-                        onClick = onOpenLocalStreamBrowser,
-                        border = BorderStroke(1.dp, SignalEmerald.copy(alpha = 0.6f)),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                    ) {
-                        Text("Tester l'écoute dans le navigateur", color = SignalEmerald)
-                    }
-                }
-                Button(
-                    onClick = onToggleLocalServer,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (localLive) OnAirCrimson else SignalEmerald,
-                        contentColor = if (localLive) StudioInk else StudioObsidian
-                    ),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                ) {
-                    Text(if (localLive) "Arrêter le Wi-Fi local" else "Démarrer le Wi-Fi local")
-                }
-            }
-        }
-
-        // Collapsible Icecast server config
-        item {
-            ExpandableSectionCard(
-                title = "Serveur Webradio (Icecast)",
-                subtitle = if (state.icecastConnection is ConnectionState.Live) "En direct" else host,
+            SettingsMenuCard(
+                title = "Diffusion de la radio",
+                subtitle = broadcastSummary,
                 icon = Icons.Filled.CellTower,
-                accent = OnAirCrimson,
-                expanded = expandIcecast,
-                onToggle = { expandIcecast = !expandIcecast }
-            ) {
-                OutlinedTextField(
-                    value = stationName,
-                    onValueChange = { stationName = it },
-                    label = { Text("Nom de la radio") },
-                    singleLine = true,
-                    colors = studioTextFieldColors(),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = host,
-                        onValueChange = { host = it },
-                        label = { Text("Adresse") },
-                        singleLine = true,
-                        colors = studioTextFieldColors(),
-                        modifier = Modifier.weight(2f)
-                    )
-                    OutlinedTextField(
-                        value = portText,
-                        onValueChange = { portText = it.filter(Char::isDigit) },
-                        label = { Text("Port") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true,
-                        colors = studioTextFieldColors(),
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = mount,
-                        onValueChange = { mount = it },
-                        label = { Text("Montage") },
-                        singleLine = true,
-                        colors = studioTextFieldColors(),
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = username,
-                        onValueChange = { username = it },
-                        label = { Text("Utilisateur") },
-                        singleLine = true,
-                        colors = studioTextFieldColors(),
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-                OutlinedTextField(
-                    value = password,
-                    onValueChange = { password = it },
-                    label = { Text("Mot de passe") },
-                    singleLine = true,
-                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
-                    trailingIcon = {
-                        IconButton(onClick = { showPassword = !showPassword }) {
-                            Icon(
-                                imageVector = if (showPassword) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
-                                contentDescription = "Afficher le mot de passe",
-                                tint = StudioInkMuted
-                            )
-                        }
-                    },
-                    colors = studioTextFieldColors(),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Button(
-                    onClick = {
-                        onUpdateIcecastConfig(
-                            state.icecastConfig.copy(
-                                host = host.trim(),
-                                port = portText.toIntOrNull()?.coerceIn(1, 65535) ?: 8000,
-                                mountPoint = mount.trim().ifBlank { "/live" },
-                                username = username.trim().ifBlank { "source" },
-                                password = password,
-                                stationName = stationName.trim().ifBlank { "OnAir" }
-                            )
-                        )
-                        onToggleIcecast()
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (state.icecastConnection is ConnectionState.Live) StudioRackElevated else OnAirCrimson,
-                        contentColor = StudioInk
-                    ),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                ) {
-                    Text(if (state.icecastConnection is ConnectionState.Live) "Arrêter la webradio" else "Enregistrer et démarrer")
-                }
-            }
+                accent = SignalEmerald,
+                badgeLabel = if (localLive || iceLive) "EN DIRECT" else null,
+                onClick = { onSelectSection(SettingsSection.BROADCAST) },
+                testTag = "settings_menu_broadcast"
+            )
         }
 
-        // Collapsible Audio & Voice Break settings
         item {
-            ExpandableSectionCard(
-                title = "Parole, Voice-Over & audio",
-                subtitle = "Fond Voice-Over ${(s.talkOverDuckVolume * 100).roundToInt()} % · Anticipation ${s.leadTimeSeconds}s",
+            SettingsMenuCard(
+                title = "Micro",
+                subtitle = micSummary,
                 icon = Icons.Filled.Mic,
-                accent = BroadcastCyan,
-                expanded = expandAudio,
-                onToggle = { expandAudio = !expandAudio }
-            ) {
-                SliderSettingRow(
-                    title = "Volume musique en Voice-Over",
-                    valueLabel = "${(s.talkOverDuckVolume * 100).roundToInt()} %",
-                    value = s.talkOverDuckVolume,
-                    valueRange = 0.05f..0.8f,
-                    steps = 14,
-                    onValueChange = { onUpdateSettings(s.copy(talkOverDuckVolume = it)) }
-                )
-                SliderSettingRow(
-                    title = "Anticipation fin de titre",
-                    valueLabel = "${s.leadTimeSeconds} s",
-                    value = s.leadTimeSeconds.toFloat(),
-                    valueRange = 0f..5f,
-                    steps = 4,
-                    onValueChange = { onUpdateSettings(s.copy(leadTimeSeconds = it.roundToInt())) }
-                )
-                SliderSettingRow(
-                    title = "Pause avant reprise musique",
-                    valueLabel = "${s.resumeDelayMs} ms",
-                    value = s.resumeDelayMs.toFloat(),
-                    valueRange = 0f..1500f,
-                    steps = 5,
-                    onValueChange = { onUpdateSettings(s.copy(resumeDelayMs = (it / 100f).roundToInt() * 100)) }
-                )
-                ToggleSettingRow(
-                    title = "Fondu doux",
-                    checked = s.duckingFadeEnabled,
-                    onCheckedChange = { onUpdateSettings(s.copy(duckingFadeEnabled = it)) }
-                )
-                ToggleSettingRow(
-                    title = "Retour micro casque",
-                    checked = s.micMonitorEnabled,
-                    onCheckedChange = { onUpdateSettings(s.copy(micMonitorEnabled = it)) }
-                )
-                ToggleSettingRow(
-                    title = "Enchaîner la playlist",
-                    checked = s.autoAdvancePlaylist,
-                    onCheckedChange = { onUpdateSettings(s.copy(autoAdvancePlaylist = it)) }
-                )
-            }
+                accent = if (state.hasMicPermission) OnAirCrimson else CueAmber,
+                badgeLabel = if (!state.hasMicPermission) "À ACTIVER" else null,
+                badgeColor = CueAmber,
+                onClick = { onSelectSection(SettingsSection.MICROPHONE) },
+                testTag = "settings_menu_microphone"
+            )
         }
 
-        // Permissions
+        // Compact Permissions section
         item {
+            Spacer(modifier = Modifier.height(4.dp))
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = StudioRack,
@@ -487,13 +296,12 @@ fun SettingsScreen(
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Autorisations", style = MaterialTheme.typography.titleMedium, color = StudioInk)
                     PermissionRow(Icons.Filled.Mic, "Microphone", state.hasMicPermission, onRequestMicPermission)
-                    PermissionRow(Icons.Filled.NotificationsActive, "Accès notifications", state.hasNotificationAccess, onOpenNotificationSettings)
                     PermissionRow(Icons.Filled.BluetoothAudio, "Bluetooth", state.hasBluetoothPermission, onRequestBluetoothPermission)
                 }
             }
         }
 
-        // SemVer card
+        // Collapsed SemVer card
         item {
             ExpandableSectionCard(
                 title = "Version v${semVer.versionName} (SemVer)",
@@ -538,11 +346,135 @@ fun SettingsScreen(
 }
 
 @Composable
+private fun SettingsSubPageContainer(
+    title: String,
+    subtitle: String,
+    onBack: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                IconButton(
+                    onClick = onBack,
+                    modifier = Modifier.testTag("settings_back_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Retour aux réglages",
+                        tint = StudioInk
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(title, style = MaterialTheme.typography.titleLarge, color = StudioInk)
+                    Text(subtitle, style = MaterialTheme.typography.bodySmall, color = StudioInkMuted)
+                }
+            }
+        }
+        item {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                content()
+            }
+        }
+        item { Spacer(modifier = Modifier.height(14.dp)) }
+    }
+}
+
+@Composable
+private fun SettingsMenuCard(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    accent: Color,
+    onClick: () -> Unit,
+    testTag: String,
+    badgeLabel: String? = null,
+    badgeColor: Color = SignalEmerald
+) {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = StudioRack,
+        border = BorderStroke(1.dp, StudioHairlineSoft),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .clickable(onClick = onClick)
+            .testTag(testTag)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(13.dp))
+                    .background(accent.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(22.dp))
+            }
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = StudioInk,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (badgeLabel != null) {
+                        Surface(
+                            shape = RoundedCornerShape(99.dp),
+                            color = if (badgeColor == SignalEmerald) SignalEmeraldDim else badgeColor.copy(alpha = 0.18f)
+                        ) {
+                            Text(
+                                text = badgeLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = badgeColor,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = StudioInkMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = "Ouvrir $title",
+                tint = StudioInkSubtle
+            )
+        }
+    }
+}
+
+@Composable
 private fun ExpandableSectionCard(
     title: String,
     subtitle: String,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    accent: androidx.compose.ui.graphics.Color,
+    icon: ImageVector,
+    accent: Color,
     expanded: Boolean,
     onToggle: () -> Unit,
     content: @Composable () -> Unit
@@ -586,7 +518,7 @@ private fun ExpandableSectionCard(
 }
 
 @Composable
-private fun SliderSettingRow(
+internal fun SliderSettingRow(
     title: String,
     valueLabel: String,
     value: Float,
@@ -614,7 +546,7 @@ private fun SliderSettingRow(
 }
 
 @Composable
-private fun ToggleSettingRow(
+internal fun ToggleSettingRow(
     title: String,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit
@@ -639,7 +571,7 @@ private fun ToggleSettingRow(
 
 @Composable
 private fun PermissionRow(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    icon: ImageVector,
     title: String,
     granted: Boolean,
     onGrant: () -> Unit

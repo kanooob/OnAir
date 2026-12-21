@@ -111,27 +111,33 @@ class RadioPlayerEngine(
             }
 
             player.setOnPreparedListener { mp ->
+                if (mediaPlayer !== mp) return@setOnPreparedListener
                 isPrepared = true
-                val dur = if (track.sourceType == AudioSourceType.EXTERNAL_STREAM) 0L else mp.duration.toLong().coerceAtLeast(0L)
+                val dur = if (track.sourceType == AudioSourceType.EXTERNAL_STREAM) 0L else runCatching { mp.duration.toLong() }.getOrDefault(0L).coerceAtLeast(0L)
                 val v = effectiveLocalVolume()
-                mp.setVolume(v, v)
-                mp.start()
+                val started = runCatching {
+                    mp.setVolume(v, v)
+                    mp.start()
+                    true
+                }.getOrDefault(false)
                 _nowPlaying.value = _nowPlaying.value.copy(
                     durationMs = dur,
-                    isPlaying = true,
+                    isPlaying = started,
                     isBuffering = false
                 )
-                startPolling()
+                if (started) startPolling()
             }
 
-            player.setOnCompletionListener {
+            player.setOnCompletionListener { mp ->
+                if (mediaPlayer !== mp) return@setOnCompletionListener
                 if (!isPausedForMic && track.sourceType == AudioSourceType.LOCAL_FILES) {
                     _nowPlaying.value = _nowPlaying.value.copy(isPlaying = false)
                     onTrackCompleted()
                 }
             }
 
-            player.setOnErrorListener { _, what, extra ->
+            player.setOnErrorListener { mp, what, extra ->
+                if (mediaPlayer !== mp) return@setOnErrorListener true
                 isPrepared = false
                 _nowPlaying.value = _nowPlaying.value.copy(isPlaying = false, isBuffering = false)
                 onPlaybackError("Erreur de lecture audio ($what / $extra)")
@@ -160,24 +166,29 @@ class RadioPlayerEngine(
     fun togglePlayPause(): Boolean {
         val mp = mediaPlayer ?: return false
         if (!isPrepared) return false
-        return if (mp.isPlaying) {
-            mp.pause()
+        val currentlyPlaying = runCatching { mp.isPlaying }.getOrDefault(false)
+        return if (currentlyPlaying) {
+            runCatching { mp.pause() }
             _nowPlaying.value = _nowPlaying.value.copy(isPlaying = false)
             false
         } else {
             val v = effectiveLocalVolume()
-            mp.setVolume(v, v)
-            mp.start()
-            _nowPlaying.value = _nowPlaying.value.copy(isPlaying = true)
-            startPolling()
-            true
+            val started = runCatching {
+                mp.setVolume(v, v)
+                mp.start()
+                true
+            }.getOrDefault(false)
+            _nowPlaying.value = _nowPlaying.value.copy(isPlaying = started)
+            if (started) startPolling()
+            started
         }
     }
 
     fun pauseForMicrophone(fade: Boolean, onPaused: () -> Unit) {
         val mp = mediaPlayer
         isPausedForMic = true
-        if (mp == null || !isPrepared || !mp.isPlaying) {
+        val currentlyPlaying = mp != null && isPrepared && runCatching { mp.isPlaying }.getOrDefault(false)
+        if (!currentlyPlaying || mp == null) {
             onPaused()
             return
         }
@@ -322,14 +333,18 @@ class RadioPlayerEngine(
     }
 
     private fun releasePlayer() {
-        runCatching {
-            mediaPlayer?.let {
-                if (it.isPlaying) it.stop()
-                it.reset()
-                it.release()
+        val mp = mediaPlayer
+        mediaPlayer = null
+        isPrepared = false
+        if (mp != null) {
+            runCatching {
+                if (runCatching { mp.isPlaying }.getOrDefault(false)) {
+                    runCatching { mp.stop() }
+                }
+                runCatching { mp.reset() }
+                mp.release()
             }
         }
-        mediaPlayer = null
     }
 
     private fun extractEmbeddedArtwork(uriString: String) = runCatching {

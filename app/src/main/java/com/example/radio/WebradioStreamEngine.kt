@@ -20,6 +20,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.Inet4Address
@@ -28,14 +29,24 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
+import kotlin.math.log10
+import kotlin.math.sqrt
 
 data class MetadataDeliveryStatus(
     val status: String = "En attente de diffusion",
@@ -44,11 +55,26 @@ data class MetadataDeliveryStatus(
 )
 
 private class LocalStreamClient(
+    val socket: Socket,
     val out: OutputStream,
-    val icyMetaInt: Int
+    val icyMetaInt: Int,
+    queueCapacity: Int = 32
 ) {
+    val queue = ArrayBlockingQueue<ByteArray>(queueCapacity)
+    val closed = AtomicBoolean(false)
+    val droppedFrames = AtomicInteger(0)
+    var writerJob: Job? = null
     var bytesSinceMeta: Int = 0
     var lastSentMetadata: String = ""
+
+    fun close() {
+        if (closed.compareAndSet(false, true)) {
+            writerJob?.cancel()
+            queue.clear()
+            runCatching { out.close() }
+            runCatching { socket.close() }
+        }
+    }
 }
 
 /**
@@ -69,6 +95,12 @@ class WebradioStreamEngine(private val context: Context) {
         private const val FRAME_MS = 40L
         private const val RING_CAPACITY = SAMPLE_RATE * 3 // 3 seconds ring buffer
         private const val ICY_META_INTERVAL = 16000
+        private const val MAX_HEADER_LINES = 64
+        private const val MAX_HEADER_LINE_LENGTH = 2048
+        private const val MAX_TOTAL_HEADER_BYTES = 16384
+        private const val HEADER_READ_TIMEOUT_MS = 5000
+        private const val CLIENT_QUEUE_CAPACITY = 48
+        private const val MAX_CONSECUTIVE_DROPS = 25
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -94,6 +126,28 @@ class WebradioStreamEngine(private val context: Context) {
     private val _metadataStatus = MutableStateFlow(MetadataDeliveryStatus())
     val metadataStatus: StateFlow<MetadataDeliveryStatus> = _metadataStatus.asStateFlow()
 
+    private val _musicLevelNormalized = MutableStateFlow(0f)
+    val musicLevelNormalized: StateFlow<Float> = _musicLevelNormalized.asStateFlow()
+
+    private val _musicDb = MutableStateFlow(-60f)
+    val musicDb: StateFlow<Float> = _musicDb.asStateFlow()
+
+    private val _activeCodecLabel = MutableStateFlow("AAC 128 kbps")
+    val activeCodecLabel: StateFlow<String> = _activeCodecLabel.asStateFlow()
+
+    @Volatile
+    private var lastMusicMeterMs: Long = 0L
+
+    // Shared real-time AAC-LC ADTS encoder (fallback to WAV PCM only if MediaCodec fails)
+    private val encoderLock = Any()
+    private var aacEncoder: AacAdtsEncoder? = null
+    @Volatile
+    private var useAacOutput: Boolean = true
+    @Volatile
+    private var activeBitrateKbps: Int = 128
+    @Volatile
+    private var activeContentType: String = AacAdtsEncoder.CONTENT_TYPE_AAC
+
     // Ring buffers for live mixing (music + mic)
     private val micLock = Any()
     private val micBuffer = ShortArray(RING_CAPACITY)
@@ -107,18 +161,29 @@ class WebradioStreamEngine(private val context: Context) {
     private var musicWrite = 0
     private var musicAvailable = 0
 
+    private val jingleLock = Any()
+    private val jingleBuffer = ShortArray(RING_CAPACITY)
+    private var jingleRead = 0
+    private var jingleWrite = 0
+    private var jingleAvailable = 0
+
     // Mixer pump job
     private var pumpJob: Job? = null
 
     // Icecast source socket
+    private val icecastGen = AtomicLong(0L)
     private var icecastSocket: Socket? = null
     private var icecastOutput: OutputStream? = null
     private var icecastConfig: IcecastConfig? = null
     private var icecastJob: Job? = null
+    private var metadataJob: Job? = null
+    private val metadataDeduplicator = MetadataDeduplicator()
 
     // Local HTTP Server
+    private val serverGen = AtomicLong(0L)
     private var serverSocket: ServerSocket? = null
     private var serverJob: Job? = null
+    private var localServerConfig: LocalServerConfig = LocalServerConfig()
     private val activeClients = CopyOnWriteArrayList<LocalStreamClient>()
 
     @Volatile
@@ -144,6 +209,33 @@ class WebradioStreamEngine(private val context: Context) {
             musicWrite = 0
             musicAvailable = 0
         }
+        _musicLevelNormalized.value = 0f
+        _musicDb.value = -60f
+        lastMusicMeterMs = 0L
+    }
+
+    fun clearJingleBuffer() {
+        synchronized(jingleLock) {
+            jingleRead = 0
+            jingleWrite = 0
+            jingleAvailable = 0
+        }
+    }
+
+    /** Push decoded mono 44.1 kHz PCM shorts from JingleEngine into the live overlay mix queue. */
+    fun pushJinglePcmShorts(samples: ShortArray, count: Int) {
+        if (count <= 0) return
+        synchronized(jingleLock) {
+            for (i in 0 until count) {
+                jingleBuffer[jingleWrite] = samples[i]
+                jingleWrite = (jingleWrite + 1) % RING_CAPACITY
+                if (jingleAvailable < RING_CAPACITY) {
+                    jingleAvailable++
+                } else {
+                    jingleRead = (jingleRead + 1) % RING_CAPACITY
+                }
+            }
+        }
     }
 
     fun updateMetadata(
@@ -165,8 +257,11 @@ class WebradioStreamEngine(private val context: Context) {
         val localLive = _localServerState.value is ConnectionState.Live
 
         if (sendToIcecast && cfg != null && iceLive) {
-            scope.launch {
-                pushIcecastMetadata(cfg, safeFormatted)
+            if (metadataDeduplicator.shouldSend(safeFormatted, force = forcePush)) {
+                metadataJob?.cancel()
+                metadataJob = scope.launch {
+                    pushIcecastMetadata(cfg, safeFormatted)
+                }
             }
         } else if (localLive && (forcePush || !iceLive)) {
             val icyClients = activeClients.count { it.icyMetaInt > 0 }
@@ -194,7 +289,8 @@ class WebradioStreamEngine(private val context: Context) {
         val iceLive = _icecastState.value is ConnectionState.Live
         val localLive = _localServerState.value is ConnectionState.Live
         if (iceLive && cfg != null && sendToIcecast) {
-            scope.launch {
+            metadataJob?.cancel()
+            metadataJob = scope.launch {
                 pushIcecastMetadata(cfg, currentFormattedMetadata)
             }
         } else if (localLive) {
@@ -237,15 +333,38 @@ class WebradioStreamEngine(private val context: Context) {
     /** Push decoded mono 44.1 kHz PCM shorts from LocalPcmDecoder / ExternalStreamPcmRelay into the live music mix queue. */
     fun pushMusicPcmShorts(samples: ShortArray, count: Int) {
         if (count <= 0) return
+        var sumSquares = 0.0
         synchronized(musicLock) {
             for (i in 0 until count) {
-                musicBuffer[musicWrite] = samples[i]
+                val sample = samples[i]
+                val norm = sample / 32768.0
+                sumSquares += norm * norm
+                musicBuffer[musicWrite] = sample
                 musicWrite = (musicWrite + 1) % RING_CAPACITY
                 if (musicAvailable < RING_CAPACITY) {
                     musicAvailable++
                 } else {
                     musicRead = (musicRead + 1) % RING_CAPACITY
                 }
+            }
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastMusicMeterMs >= 80L) {
+            lastMusicMeterMs = now
+            val rms = sqrt(sumSquares / count)
+            val db = if (rms > 1e-6) (20.0 * log10(rms)).toFloat().coerceIn(-60f, 0f) else -60f
+            val normalized = ((db + 54f) / 54f).coerceIn(0f, 1f)
+            _musicDb.value = db
+            _musicLevelNormalized.value = normalized
+        }
+    }
+
+    fun decayMusicMeterIfIdle() {
+        val now = SystemClock.elapsedRealtime()
+        if (lastMusicMeterMs == 0L || now - lastMusicMeterMs > 300L) {
+            if (_musicLevelNormalized.value != 0f) {
+                _musicLevelNormalized.value = 0f
+                _musicDb.value = -60f
             }
         }
     }
@@ -262,34 +381,48 @@ class WebradioStreamEngine(private val context: Context) {
         _icecastState.value = ConnectionState.Connecting
         _streamLog.value = "Connexion à ${config.host}:${config.port}${config.mountPoint}..."
 
+        val myGen = icecastGen.incrementAndGet()
         icecastJob = scope.launch {
+            var openedSocket: Socket? = null
             runCatching {
-                val socket = if (config.useSsl) {
-                    SSLSocketFactory.getDefault().createSocket()
-                } else {
-                    Socket()
-                }
-                socket.connect(InetSocketAddress(config.host.trim(), config.port), 8000)
-                socket.soTimeout = 8000
-                socket.tcpNoDelay = true
+                val safeHost = HttpSecurityUtils.sanitizeHttpHeaderValue(config.host, maxLength = 253)
+                val safeMount = HttpSecurityUtils.sanitizeMountPath(config.mountPoint)
+                val safeUser = HttpSecurityUtils.sanitizeHttpHeaderValue(config.username, maxLength = 128)
+                val safeName = HttpSecurityUtils.sanitizeHttpHeaderValue(config.stationName, maxLength = 128).ifBlank { "OnAir" }
+                val safeDesc = HttpSecurityUtils.sanitizeHttpHeaderValue(config.stationDescription, maxLength = 256)
+                val safeGenre = HttpSecurityUtils.sanitizeHttpHeaderValue(config.stationGenre, maxLength = 128)
+
+                val socket = createSocketWithOptionalTls(
+                    host = safeHost,
+                    port = config.port,
+                    useSsl = config.useSsl,
+                    connectTimeoutMs = 8000,
+                    readTimeoutMs = 8000
+                )
+                openedSocket = socket
                 val out = socket.getOutputStream()
                 val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
 
-                val normalizedMount = if (config.mountPoint.startsWith("/")) config.mountPoint else "/${config.mountPoint}"
-                val credentials = "${config.username}:${config.password}"
+                val credentials = "$safeUser:${config.password}"
                 val authHeader = Base64.encodeToString(credentials.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
 
+                // Start/reconfigure the shared AAC encoder before sending Content-Type to Icecast
+                val isAac = ensureEncoderStarted(config.bitrateKbps)
+                val contentType = if (isAac) AacAdtsEncoder.CONTENT_TYPE_AAC else AacAdtsEncoder.CONTENT_TYPE_WAV
+                val realBitrate = if (isAac) activeBitrateKbps else (SAMPLE_RATE * 16 / 1000)
+
                 val request = buildString {
-                    append("PUT $normalizedMount HTTP/1.1\r\n")
-                    append("Host: ${config.host.trim()}:${config.port}\r\n")
+                    append("PUT $safeMount HTTP/1.1\r\n")
+                    append("Host: $safeHost:${config.port}\r\n")
                     append("Authorization: Basic $authHeader\r\n")
-                    append("User-Agent: OnAir/1.3.0\r\n")
-                    append("Content-Type: audio/wav\r\n")
+                    append("User-Agent: OnAir/1.4.0\r\n")
+                    append("Content-Type: $contentType\r\n")
                     append("Ice-Public: ${if (config.isPublic) "1" else "0"}\r\n")
-                    append("Ice-Name: ${config.stationName}\r\n")
-                    append("Ice-Description: ${config.stationDescription}\r\n")
-                    append("Ice-Genre: ${config.stationGenre}\r\n")
-                    append("Ice-Audio-Info: samplerate=$SAMPLE_RATE;channels=1;bitrate=${config.bitrateKbps}\r\n")
+                    append("Ice-Name: $safeName\r\n")
+                    append("Ice-Description: $safeDesc\r\n")
+                    append("Ice-Genre: $safeGenre\r\n")
+                    append("Ice-Bitrate: $realBitrate\r\n")
+                    append("Ice-Audio-Info: samplerate=$SAMPLE_RATE;channels=1;bitrate=$realBitrate\r\n")
                     append("Expect: 100-continue\r\n")
                     append("\r\n")
                 }
@@ -305,43 +438,71 @@ class WebradioStreamEngine(private val context: Context) {
                         else "Refus serveur : $statusLine"
                     )
                 }
+                // Drain remaining handshake headers before streaming audio bytes
+                var hLines = 0
+                while (hLines < 32) {
+                    val line = reader.readLine() ?: break
+                    if (line.isBlank()) break
+                    hLines++
+                }
 
-                val header = createStreamingWavHeader(SAMPLE_RATE, 1, 16)
-                out.write(header)
-                out.flush()
-                _bytesSent.value += header.size
+                if (!isAac) {
+                    val header = createStreamingWavHeader(SAMPLE_RATE, 1, 16)
+                    out.write(header)
+                    out.flush()
+                    _bytesSent.value += header.size
+                }
+
+                if (myGen != icecastGen.get()) {
+                    runCatching { socket.close() }
+                    return@runCatching
+                }
 
                 icecastSocket = socket
                 icecastOutput = out
+                metadataDeduplicator.reset()
                 val scheme = if (config.useSsl) "https" else "http"
-                val endpoint = "$scheme://${config.host.trim()}:${config.port}$normalizedMount"
+                val endpoint = "$scheme://$safeHost:${config.port}$safeMount"
                 _icecastState.value = ConnectionState.Live(endpoint, SystemClock.elapsedRealtime())
-                _streamLog.value = "Flux Icecast EN DIRECT → $endpoint"
+                _streamLog.value = "Flux Icecast EN DIRECT (${_activeCodecLabel.value}) → $endpoint"
                 ensurePumpRunning()
 
                 // Send initial track metadata immediately after stream mount is ready
                 if (sendInitialMetadata) {
-                    launch {
+                    metadataJob?.cancel()
+                    metadataJob = launch {
                         delay(450L)
-                        pushIcecastMetadata(config, currentFormattedMetadata)
+                        if (myGen == icecastGen.get()) {
+                            pushIcecastMetadata(config, currentFormattedMetadata)
+                        }
                     }
                 }
             }.onFailure { err ->
-                stopIcecast()
+                runCatching { openedSocket?.close() }
+                if (myGen != icecastGen.get()) return@onFailure
+                if (openedSocket == null || icecastSocket === openedSocket) {
+                    icecastSocket = null
+                    icecastOutput = null
+                }
                 val msg = err.localizedMessage ?: "Échec de connexion Icecast"
                 _icecastState.value = ConnectionState.Error(msg)
                 _streamLog.value = "Erreur Icecast : $msg"
+                stopPumpIfIdle()
             }
         }
     }
 
     fun stopIcecast() {
+        icecastGen.incrementAndGet()
+        metadataJob?.cancel()
+        metadataJob = null
         icecastJob?.cancel()
         icecastJob = null
         runCatching { icecastOutput?.close() }
         runCatching { icecastSocket?.close() }
         icecastOutput = null
         icecastSocket = null
+        metadataDeduplicator.reset()
         if (_icecastState.value !is ConnectionState.Error) {
             _icecastState.value = ConnectionState.Disconnected
         }
@@ -350,27 +511,61 @@ class WebradioStreamEngine(private val context: Context) {
 
     fun startLocalServer(config: LocalServerConfig) {
         stopLocalServer()
+        localServerConfig = config
         currentStationName = config.stationName.ifBlank { "OnAir Local" }
         _localServerState.value = ConnectionState.Connecting
         val ip = refreshLocalIp() ?: "127.0.0.1"
         _streamLog.value = "Démarrage serveur Wi-Fi sur $ip:${config.port}..."
 
+        val myGen = serverGen.incrementAndGet()
         serverJob = scope.launch {
+            var openedServer: ServerSocket? = null
             runCatching {
+                ensureEncoderStarted(icecastConfig?.bitrateKbps ?: activeBitrateKbps)
                 val ss = ServerSocket()
                 ss.reuseAddress = true
-                ss.bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), config.port))
+                ss.bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), config.port), 16)
+                openedServer = ss
+                if (myGen != serverGen.get()) {
+                    runCatching { ss.close() }
+                    return@runCatching
+                }
                 serverSocket = ss
                 val url = "http://$ip:${config.port}"
-                _localServerState.value = ConnectionState.Live(url, SystemClock.elapsedRealtime())
-                _streamLog.value = "Serveur Wi-Fi prêt → $url"
-                ensurePumpRunning()
 
-                while (isActive && !ss.isClosed) {
-                    val client = runCatching { ss.accept() }.getOrNull() ?: continue
-                    launch(Dispatchers.IO) { handleLocalClient(client) }
+                // Start the accept loop immediately and warm the server with a self-probe so
+                // external LAN clients can connect right away without opening the link on the phone.
+                val acceptJob = launch(Dispatchers.IO) {
+                    while (isActive && myGen == serverGen.get() && !ss.isClosed) {
+                        val client = runCatching { ss.accept() }.getOrNull() ?: continue
+                        launch(Dispatchers.IO) { handleLocalClient(client) }
+                    }
                 }
+
+                runCatching {
+                    Socket().use { probe ->
+                        probe.soTimeout = 1000
+                        probe.connect(InetSocketAddress("127.0.0.1", config.port), 1000)
+                        val req = "GET /status HTTP/1.1\r\nHost: 127.0.0.1:${config.port}\r\nConnection: close\r\n\r\n"
+                        probe.getOutputStream().write(req.toByteArray(Charsets.UTF_8))
+                        probe.getOutputStream().flush()
+                        probe.getInputStream().read()
+                    }
+                }
+
+                if (myGen != serverGen.get()) {
+                    acceptJob.cancel()
+                    runCatching { ss.close() }
+                    return@runCatching
+                }
+
+                _localServerState.value = ConnectionState.Live(url, SystemClock.elapsedRealtime())
+                _streamLog.value = "Serveur Wi-Fi EN DIRECT (${_activeCodecLabel.value}) → $url"
+                ensurePumpRunning()
+                acceptJob.join()
             }.onFailure { err ->
+                runCatching { openedServer?.close() }
+                if (myGen != serverGen.get()) return@onFailure
                 val msg = err.localizedMessage ?: "Impossible d'ouvrir le port ${config.port}"
                 _localServerState.value = ConnectionState.Error(msg)
                 _streamLog.value = "Erreur serveur Wi-Fi : $msg"
@@ -379,9 +574,10 @@ class WebradioStreamEngine(private val context: Context) {
     }
 
     fun stopLocalServer() {
+        serverGen.incrementAndGet()
         serverJob?.cancel()
         serverJob = null
-        activeClients.forEach { runCatching { it.out.close() } }
+        activeClients.forEach { it.close() }
         activeClients.clear()
         _listenersCount.value = 0
         runCatching { serverSocket?.close() }
@@ -395,6 +591,44 @@ class WebradioStreamEngine(private val context: Context) {
         stopLocalServer()
         pumpJob?.cancel()
         pumpJob = null
+        releaseEncoder()
+    }
+
+    private fun ensureEncoderStarted(bitrateKbps: Int): Boolean {
+        val targetKbps = bitrateKbps.coerceIn(32, 320)
+        synchronized(encoderLock) {
+            val existing = aacEncoder
+            if (existing != null && existing.isStarted && existing.targetBitrateKbps == targetKbps) {
+                return true
+            }
+            existing?.release()
+            val candidate = AacAdtsEncoder(
+                sampleRate = SAMPLE_RATE,
+                channelCount = 1,
+                bitrateKbps = targetKbps
+            )
+            return if (candidate.start()) {
+                aacEncoder = candidate
+                useAacOutput = true
+                activeBitrateKbps = targetKbps
+                activeContentType = AacAdtsEncoder.CONTENT_TYPE_AAC
+                _activeCodecLabel.value = "AAC $targetKbps kbps"
+                true
+            } else {
+                aacEncoder = null
+                useAacOutput = false
+                activeContentType = AacAdtsEncoder.CONTENT_TYPE_WAV
+                _activeCodecLabel.value = "WAV PCM 705 kbps (fallback)"
+                false
+            }
+        }
+    }
+
+    private fun releaseEncoder() {
+        synchronized(encoderLock) {
+            aacEncoder?.release()
+            aacEncoder = null
+        }
     }
 
     private fun ensurePumpRunning() {
@@ -409,42 +643,61 @@ class WebradioStreamEngine(private val context: Context) {
                 for (i in 0 until FRAME_SAMPLES) {
                     val m = popMicSample().toInt()
                     val mu = popMusicSample().toInt()
-                    val mixed = (m + mu).coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                    val j = popJingleSample().toInt()
+                    val mixed = (m + mu + j).coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
                     mixedBytes[byteIdx++] = (mixed and 0xFF).toByte()
                     mixedBytes[byteIdx++] = ((mixed shr 8) and 0xFF).toByte()
                 }
 
-                // Write frame to Icecast
-                val icOut = icecastOutput
-                if (icOut != null && _icecastState.value is ConnectionState.Live) {
-                    runCatching {
-                        icOut.write(mixedBytes)
-                        icOut.flush()
-                        _bytesSent.value += mixedBytes.size
-                    }.onFailure {
-                        _icecastState.value = ConnectionState.Error("Connexion Icecast interrompue")
-                        _streamLog.value = "Connexion Icecast perdue"
-                        stopIcecast()
+                // Encode once and share the exact same byte stream between Icecast and local clients
+                val encodedChunk = if (useAacOutput) {
+                    synchronized(encoderLock) {
+                        val enc = aacEncoder
+                        if (enc != null && enc.isStarted) enc.encodePcm(mixedBytes, mixedBytes.size) else ByteArray(0)
                     }
+                } else {
+                    mixedBytes
                 }
 
-                // Write frame to all local HTTP listeners (with optional ICY inline metadata)
-                if (activeClients.isNotEmpty()) {
-                    val metaSnapshot = currentFormattedMetadata
-                    val dead = mutableListOf<LocalStreamClient>()
-                    for (client in activeClients) {
+                if (encodedChunk.isNotEmpty()) {
+                    // Write frame to Icecast
+                    val icOut = icecastOutput
+                    val activeIceGen = icecastGen.get()
+                    if (icOut != null && _icecastState.value is ConnectionState.Live) {
                         runCatching {
-                            writeAudioToLocalClient(client, mixedBytes, metaSnapshot)
-                            client.out.flush()
-                            _bytesSent.value += mixedBytes.size
+                            icOut.write(encodedChunk)
+                            icOut.flush()
+                            _bytesSent.value += encodedChunk.size
                         }.onFailure {
-                            dead.add(client)
+                            if (activeIceGen == icecastGen.get()) {
+                                _icecastState.value = ConnectionState.Error("Connexion Icecast interrompue")
+                                _streamLog.value = "Connexion Icecast perdue"
+                                stopIcecast()
+                            }
                         }
                     }
-                    if (dead.isNotEmpty()) {
-                        dead.forEach { runCatching { it.out.close() } }
-                        activeClients.removeAll(dead.toSet())
-                        _listenersCount.value = activeClients.size
+
+                    // Non-blocking enqueue to each local listener's bounded queue so slow clients never block others or Icecast
+                    if (activeClients.isNotEmpty()) {
+                        val stale = mutableListOf<LocalStreamClient>()
+                        for (client in activeClients) {
+                            if (client.closed.get()) {
+                                stale.add(client)
+                                continue
+                            }
+                            if (client.queue.offer(encodedChunk)) {
+                                client.droppedFrames.set(0)
+                            } else {
+                                if (client.droppedFrames.incrementAndGet() >= MAX_CONSECUTIVE_DROPS) {
+                                    stale.add(client)
+                                }
+                            }
+                        }
+                        if (stale.isNotEmpty()) {
+                            stale.forEach { it.close() }
+                            activeClients.removeAll(stale.toSet())
+                            _listenersCount.value = activeClients.size
+                        }
                     }
                 }
 
@@ -454,6 +707,26 @@ class WebradioStreamEngine(private val context: Context) {
                     delay(sleepMs)
                 } else {
                     nextTickMs = SystemClock.elapsedRealtime()
+                }
+            }
+        }
+    }
+
+    private fun startClientWriter(client: LocalStreamClient) {
+        client.writerJob = scope.launch {
+            try {
+                while (isActive && !client.closed.get()) {
+                    val chunk = client.queue.poll(500L, TimeUnit.MILLISECONDS) ?: continue
+                    writeAudioToLocalClient(client, chunk, currentFormattedMetadata)
+                    client.out.flush()
+                    _bytesSent.value += chunk.size
+                }
+            } catch (_: Exception) {
+                // Client disconnected or write failed
+            } finally {
+                client.close()
+                if (activeClients.remove(client)) {
+                    _listenersCount.value = activeClients.size
                 }
             }
         }
@@ -490,7 +763,7 @@ class WebradioStreamEngine(private val context: Context) {
     }
 
     private fun buildIcyMetadataBlock(streamTitle: String): ByteArray {
-        val sanitized = streamTitle.replace("'", "’").replace("\r", " ").replace("\n", " ").trim()
+        val sanitized = HttpSecurityUtils.sanitizeIcyTitle(streamTitle)
         val raw = "StreamTitle='$sanitized';".toByteArray(Charsets.UTF_8)
         val paddedUnits = ((raw.size + 15) / 16).coerceIn(1, 255)
         val maxLen = paddedUnits * 16
@@ -505,6 +778,7 @@ class WebradioStreamEngine(private val context: Context) {
         if (_icecastState.value !is ConnectionState.Live && _localServerState.value !is ConnectionState.Live) {
             pumpJob?.cancel()
             pumpJob = null
+            releaseEncoder()
         }
     }
 
@@ -524,42 +798,171 @@ class WebradioStreamEngine(private val context: Context) {
         return v
     }
 
+    private fun popJingleSample(): Short = synchronized(jingleLock) {
+        if (jingleAvailable <= 0) return 0
+        val v = jingleBuffer[jingleRead]
+        jingleRead = (jingleRead + 1) % RING_CAPACITY
+        jingleAvailable--
+        return v
+    }
+
+    private fun isLocalNetworkAddress(addr: InetAddress?): Boolean {
+        if (addr == null) return false
+        if (addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress) return true
+        val bytes = addr.address ?: return false
+        // Handle IPv4-mapped IPv6 addresses (::ffff:a.b.c.d)
+        if (bytes.size == 16 &&
+            bytes.copyOfRange(0, 10).all { it == 0.toByte() } &&
+            bytes[10] == 0xFF.toByte() && bytes[11] == 0xFF.toByte()
+        ) {
+            val mapped = runCatching { InetAddress.getByAddress(bytes.copyOfRange(12, 16)) }.getOrNull()
+            return mapped != null && (mapped.isLoopbackAddress || mapped.isSiteLocalAddress || mapped.isLinkLocalAddress)
+        }
+        // Handle IPv6 Unique Local Addresses (fc00::/7)
+        if (bytes.size == 16 && (bytes[0].toInt() and 0xFE) == 0xFC) {
+            return true
+        }
+        return false
+    }
+
+    private fun readBoundedHttpHeaders(input: InputStream): List<String>? {
+        val lines = mutableListOf<String>()
+        var totalBytes = 0
+        val lineBuf = StringBuilder()
+
+        while (lines.size < MAX_HEADER_LINES) {
+            lineBuf.setLength(0)
+            var prevCr = false
+            while (true) {
+                val b = input.read()
+                if (b < 0) return if (lines.isEmpty()) null else lines
+                totalBytes++
+                if (totalBytes > MAX_TOTAL_HEADER_BYTES || lineBuf.length >= MAX_HEADER_LINE_LENGTH) {
+                    return null
+                }
+                if (b == '\n'.code) break
+                if (b == '\r'.code) {
+                    prevCr = true
+                    continue
+                }
+                if (prevCr) {
+                    lineBuf.append('\r')
+                    prevCr = false
+                }
+                lineBuf.append(b.toChar())
+            }
+            val line = lineBuf.toString()
+            if (line.isEmpty()) break
+            lines.add(line)
+        }
+        return if (lines.isEmpty()) null else lines
+    }
+
+    private fun extractQueryParam(rawTarget: String, key: String): String? {
+        val query = rawTarget.substringAfter('?', "")
+        if (query.isBlank()) return null
+        for (pair in query.split('&')) {
+            val eqIdx = pair.indexOf('=')
+            if (eqIdx <= 0) continue
+            val k = pair.substring(0, eqIdx)
+            if (k == key) {
+                return runCatching { URLDecoder.decode(pair.substring(eqIdx + 1), "UTF-8") }.getOrNull()
+            }
+        }
+        return null
+    }
+
+    private fun sendSimpleHttpError(out: OutputStream, status: String, message: String) {
+        val body = message.toByteArray(Charsets.UTF_8)
+        val resp = buildString {
+            append("HTTP/1.1 $status\r\n")
+            append("Content-Type: text/plain; charset=utf-8\r\n")
+            append("Content-Length: ${body.size}\r\n")
+            append("Cache-Control: no-store\r\n")
+            append("Connection: close\r\n")
+            append("\r\n")
+        }
+        runCatching {
+            out.write(resp.toByteArray(Charsets.UTF_8))
+            out.write(body)
+            out.flush()
+        }
+    }
+
     private fun handleLocalClient(socket: Socket) {
         runCatching {
             socket.tcpNoDelay = true
-            val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
-            val requestLine = reader.readLine().orEmpty()
+            socket.soTimeout = HEADER_READ_TIMEOUT_MS
+            val cfg = localServerConfig
+            val out = socket.getOutputStream()
+
+            if (cfg.localNetworkOnly && !isLocalNetworkAddress(socket.inetAddress)) {
+                sendSimpleHttpError(out, "403 Forbidden", "Accès réservé au réseau local.")
+                socket.close()
+                return
+            }
+
+            val headerLines = readBoundedHttpHeaders(socket.getInputStream())
+            if (headerLines == null) {
+                sendSimpleHttpError(out, "400 Bad Request", "Requête invalide ou en-têtes trop volumineux.")
+                socket.close()
+                return
+            }
+
+            val requestLine = headerLines.first()
             var wantsIcyMetadata = false
-            while (true) {
-                val line = reader.readLine()
-                if (line.isNullOrBlank()) break
+            var bearerToken: String? = null
+            for (i in 1 until headerLines.size) {
+                val line = headerLines[i]
                 if (line.startsWith("Icy-MetaData:", ignoreCase = true) && line.contains("1")) {
                     wantsIcyMetadata = true
+                } else if (line.startsWith("Authorization:", ignoreCase = true)) {
+                    val value = line.substringAfter(':', "").trim()
+                    if (value.startsWith("Bearer ", ignoreCase = true)) {
+                        bearerToken = value.substring(7).trim()
+                    }
                 }
             }
 
             val parts = requestLine.split(" ")
             val method = parts.getOrNull(0).orEmpty().uppercase()
-            val path = parts.getOrNull(1).orEmpty()
-            val out = socket.getOutputStream()
+            val rawTarget = parts.getOrNull(1).orEmpty()
+            val path = rawTarget.substringBefore('?')
 
-            when {
-                path.startsWith("/favicon.ico") -> {
-                    out.write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".toByteArray(Charsets.UTF_8))
-                    out.flush()
+            if (path == "/favicon.ico") {
+                out.write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".toByteArray(Charsets.UTF_8))
+                out.flush()
+                socket.close()
+                return
+            }
+
+            if (cfg.requireAuth && cfg.authToken.isNotBlank()) {
+                val queryToken = extractQueryParam(rawTarget, "token").orEmpty()
+                val provided = if (queryToken.isNotBlank()) queryToken else bearerToken.orEmpty()
+                if (!HttpSecurityUtils.constantTimeEquals(provided, cfg.authToken)) {
+                    sendSimpleHttpError(out, "401 Unauthorized", "Jeton d'accès requis (?token=...).")
                     socket.close()
+                    return
                 }
-                path.startsWith("/stream") -> {
-                    val safeName = currentStationName.replace("\r", " ").replace("\n", " ")
-                    val safeMeta = currentFormattedMetadata.replace("\r", " ").replace("\n", " ")
+            }
+
+            when (path) {
+                "/stream" -> {
+                    if (activeClients.size >= cfg.maxClients.coerceIn(1, 32)) {
+                        sendSimpleHttpError(out, "503 Service Unavailable", "Limite maximale de clients atteinte.")
+                        socket.close()
+                        return
+                    }
+                    val safeName = HttpSecurityUtils.sanitizeHttpHeaderValue(currentStationName, 128)
+                    val safeMeta = HttpSecurityUtils.sanitizeHttpHeaderValue(currentFormattedMetadata, 256)
                     val metaInt = if (wantsIcyMetadata) ICY_META_INTERVAL else 0
+                    val contentType = activeContentType
                     val headers = buildString {
                         append("HTTP/1.1 200 OK\r\n")
-                        append("Content-Type: audio/wav\r\n")
+                        append("Content-Type: $contentType\r\n")
                         append("Cache-Control: no-cache, no-store, must-revalidate\r\n")
                         append("Pragma: no-cache\r\n")
                         append("Accept-Ranges: none\r\n")
-                        append("Access-Control-Allow-Origin: *\r\n")
                         append("Connection: close\r\n")
                         append("icy-name: $safeName\r\n")
                         append("icy-description: $safeMeta\r\n")
@@ -574,15 +977,24 @@ class WebradioStreamEngine(private val context: Context) {
                         socket.close()
                         return
                     }
-                    val wavHeader = createStreamingWavHeader(SAMPLE_RATE, 1, 16)
-                    val client = LocalStreamClient(out = out, icyMetaInt = metaInt)
-                    writeAudioToLocalClient(client, wavHeader, currentFormattedMetadata)
-                    out.flush()
+                    // Disable read timeout once streaming starts; write timeout/drops handled via bounded queue
+                    socket.soTimeout = 0
+                    val client = LocalStreamClient(
+                        socket = socket,
+                        out = out,
+                        icyMetaInt = metaInt,
+                        queueCapacity = CLIENT_QUEUE_CAPACITY
+                    )
+                    if (!useAacOutput) {
+                        val wavHeader = createStreamingWavHeader(SAMPLE_RATE, 1, 16)
+                        client.queue.offer(wavHeader)
+                    }
                     activeClients.add(client)
                     _listenersCount.value = activeClients.size
+                    startClientWriter(client)
                     ensurePumpRunning()
                 }
-                path.startsWith("/status") -> {
+                "/status" -> {
                     val json = JSONObject()
                         .put("station", currentStationName)
                         .put("formatted", currentFormattedMetadata)
@@ -590,8 +1002,10 @@ class WebradioStreamEngine(private val context: Context) {
                         .put("artist", currentArtist)
                         .put("micLive", currentMicLive)
                         .put("listeners", activeClients.size)
+                        .put("maxClients", cfg.maxClients)
+                        .put("codec", _activeCodecLabel.value)
                         .put("metadataStatus", _metadataStatus.value.status)
-                        .put("version", "1.3.0")
+                        .put("version", "1.4.0")
                         .toString()
                     val body = json.toByteArray(Charsets.UTF_8)
                     val response = buildString {
@@ -599,7 +1013,6 @@ class WebradioStreamEngine(private val context: Context) {
                         append("Content-Type: application/json; charset=utf-8\r\n")
                         append("Content-Length: ${body.size}\r\n")
                         append("Cache-Control: no-store\r\n")
-                        append("Access-Control-Allow-Origin: *\r\n")
                         append("Connection: close\r\n")
                         append("\r\n")
                     }
@@ -609,8 +1022,9 @@ class WebradioStreamEngine(private val context: Context) {
                     socket.close()
                 }
                 else -> {
-                    val safeStation = currentStationName
-                    val safeMeta = currentFormattedMetadata
+                    val safeStation = HttpSecurityUtils.escapeHtml(currentStationName)
+                    val safeMeta = HttpSecurityUtils.escapeHtml(currentFormattedMetadata)
+                    val safeCodec = HttpSecurityUtils.escapeHtml(_activeCodecLabel.value)
                     val html = """
                         <!DOCTYPE html>
                         <html lang="fr">
@@ -634,25 +1048,29 @@ class WebradioStreamEngine(private val context: Context) {
                             <span class="badge" id="badge">● EN DIRECT — ONAIR</span>
                             <h1>$safeStation</h1>
                             <div class="meta" id="np">$safeMeta</div>
-                            <audio id="player" controls autoplay playsinline src="/stream"></audio>
+                            <audio id="player" controls autoplay playsinline></audio>
                             <div>
                               <button class="btn" onclick="restart()">Relancer le direct</button>
                             </div>
-                            <div class="sub" id="info">Flux audio local 44.1 kHz · v1.3.0</div>
+                            <div class="sub" id="info">Flux local · $safeCodec · v1.4.0</div>
                           </div>
                           <script>
+                            const qs = window.location.search || '';
+                            const player = document.getElementById('player');
+                            player.src = '/stream' + qs;
                             function restart() {
-                              const p = document.getElementById('player');
-                              p.src = '/stream?t=' + Date.now();
-                              p.play().catch(()=>{});
+                              const sep = qs ? '&' : '?';
+                              player.src = '/stream' + qs + sep + 't=' + Date.now();
+                              player.play().catch(()=>{});
                             }
                             setInterval(async () => {
                               try {
-                                const r = await fetch('/status');
+                                const r = await fetch('/status' + qs);
+                                if (!r.ok) return;
                                 const j = await r.json();
                                 document.getElementById('np').textContent = j.formatted || j.title;
-                                document.getElementById('badge').textContent = j.micLive ? 'MICRO EN DIRECT' : '● EN DIRECT — ' + j.station.toUpperCase();
-                                document.getElementById('info').textContent = j.listeners + ' auditeur(s) · Flux audio local 44.1 kHz';
+                                document.getElementById('badge').textContent = j.micLive ? 'MICRO EN DIRECT' : '● EN DIRECT — ' + (j.station || '').toUpperCase();
+                                document.getElementById('info').textContent = j.listeners + '/' + j.maxClients + ' auditeur(s) · ' + (j.codec || '');
                               } catch(e) {}
                             }, 1500);
                           </script>
@@ -686,6 +1104,7 @@ class WebradioStreamEngine(private val context: Context) {
 
         val timeStr = nowTimestamp()
         if (finalResult.code in 200..299) {
+            metadataDeduplicator.markSent(song)
             _metadataStatus.value = MetadataDeliveryStatus(
                 status = "Envoyée à Icecast (${finalResult.statusLine.ifBlank { "200 OK" }})",
                 isError = false,
@@ -705,6 +1124,34 @@ class WebradioStreamEngine(private val context: Context) {
 
     private data class HttpMetaResult(val code: Int, val statusLine: String, val error: String? = null)
 
+    private fun createSocketWithOptionalTls(
+        host: String,
+        port: Int,
+        useSsl: Boolean,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int
+    ): Socket {
+        val tcpSocket = Socket()
+        tcpSocket.connect(InetSocketAddress(host, port), connectTimeoutMs)
+        tcpSocket.soTimeout = readTimeoutMs
+        tcpSocket.tcpNoDelay = true
+        if (!useSsl) return tcpSocket
+
+        val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+        val sslSocket = sslFactory.createSocket(tcpSocket, host, port, true) as SSLSocket
+        sslSocket.soTimeout = readTimeoutMs
+        sslSocket.tcpNoDelay = true
+        val params = sslSocket.sslParameters
+        // Enforce standard TLS hostname verification against certificate SAN/CN
+        params.endpointIdentificationAlgorithm = "HTTPS"
+        if (host.any { it.isLetter() }) {
+            params.serverNames = listOf(SNIHostName(host))
+        }
+        sslSocket.sslParameters = params
+        sslSocket.startHandshake()
+        return sslSocket
+    }
+
     private fun sendMetadataHttpRequest(
         config: IcecastConfig,
         song: String,
@@ -712,9 +1159,10 @@ class WebradioStreamEngine(private val context: Context) {
     ): HttpMetaResult {
         var socket: Socket? = null
         return runCatching {
-            val host = config.host.trim()
-            val encodedSong = URLEncoder.encode(song, "UTF-8").replace("+", "%20")
-            val normalizedMount = if (config.mountPoint.startsWith("/")) config.mountPoint else "/${config.mountPoint}"
+            val host = HttpSecurityUtils.sanitizeHttpHeaderValue(config.host, maxLength = 253)
+            val cleanSong = HttpSecurityUtils.sanitizeHttpHeaderValue(song, maxLength = 512)
+            val encodedSong = URLEncoder.encode(cleanSong, "UTF-8").replace("+", "%20")
+            val normalizedMount = HttpSecurityUtils.sanitizeMountPath(config.mountPoint)
             val encodedMount = if (encodeSlash) {
                 URLEncoder.encode(normalizedMount, "UTF-8").replace("+", "%20")
             } else {
@@ -724,19 +1172,24 @@ class WebradioStreamEngine(private val context: Context) {
             }
 
             val path = "/admin/metadata?mount=$encodedMount&mode=updinfo&charset=UTF-8&song=$encodedSong"
+            val safeUser = HttpSecurityUtils.sanitizeHttpHeaderValue(config.username, maxLength = 128)
             val creds = Base64.encodeToString(
-                "${config.username}:${config.password}".toByteArray(Charsets.UTF_8),
+                "$safeUser:${config.password}".toByteArray(Charsets.UTF_8),
                 Base64.NO_WRAP
             )
 
-            socket = if (config.useSsl) SSLSocketFactory.getDefault().createSocket() else Socket()
-            socket!!.connect(InetSocketAddress(host, config.port), 5000)
-            socket!!.soTimeout = 5000
+            socket = createSocketWithOptionalTls(
+                host = host,
+                port = config.port,
+                useSsl = config.useSsl,
+                connectTimeoutMs = 5000,
+                readTimeoutMs = 5000
+            )
 
             val req = buildString {
                 append("GET $path HTTP/1.1\r\n")
                 append("Host: $host:${config.port}\r\n")
-                append("User-Agent: OnAir/1.3.0\r\n")
+                append("User-Agent: OnAir/1.4.0\r\n")
                 append("Authorization: Basic $creds\r\n")
                 append("Accept: */*\r\n")
                 append("Connection: close\r\n")
@@ -808,7 +1261,10 @@ class WebradioStreamEngine(private val context: Context) {
             val list = NetworkInterface.getNetworkInterfaces().toList()
             val preferred = list.filter { iface ->
                 val n = iface.name.lowercase()
-                iface.isUp && !iface.isLoopback && (n.startsWith("wlan") || n.startsWith("eth") || n.startsWith("ap"))
+                iface.isUp && !iface.isLoopback && (
+                    n.startsWith("wlan") || n.startsWith("eth") || n.startsWith("ap") ||
+                        n.startsWith("swlan") || n.startsWith("softap") || n.startsWith("rndis")
+                    )
             }
             for (iface in preferred + list.filter { it.isUp && !it.isLoopback }) {
                 val addrs = iface.inetAddresses

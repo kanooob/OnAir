@@ -8,6 +8,7 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.os.SystemClock
+import com.example.model.TalkState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -17,7 +18,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlin.math.abs
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.sqrt
@@ -29,6 +30,21 @@ data class MicTelemetry(
     val elapsedMs: Long = 0L,
     val error: String? = null
 )
+
+/**
+ * Pure state-transition rules for microphone talk-state so transitions are unit-testable
+ * without Android hardware dependencies.
+ */
+object MicStateTransitions {
+    fun afterStartAttempt(started: Boolean): TalkState =
+        if (started) TalkState.LIVE_MIC else TalkState.IDLE
+
+    fun afterCancelArmed(): TalkState = TalkState.IDLE
+
+    fun afterStopMic(): TalkState = TalkState.RESUMING
+
+    fun afterResumeComplete(): TalkState = TalkState.IDLE
+}
 
 /**
  * Real-time PCM microphone capture engine for live voice breaks ("Prise de parole").
@@ -44,6 +60,7 @@ class MicrophoneEngine(
     private val encoding = AudioFormat.ENCODING_PCM_16BIT
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val generation = AtomicLong(0L)
     private var captureJob: Job? = null
     private var audioRecord: AudioRecord? = null
     private var monitorTrack: AudioTrack? = null
@@ -72,10 +89,15 @@ class MicrophoneEngine(
         monitorEnabled = enabled
     }
 
+    /**
+     * Attempts to initialize and start microphone capture.
+     * Returns true ONLY once AudioRecord confirms RECORDSTATE_RECORDING.
+     */
     @SuppressLint("MissingPermission")
-    fun start(preferredOutput: AudioDeviceInfo? = null, preferredInput: AudioDeviceInfo? = null) {
-        if (captureJob?.isActive == true) return
+    fun start(preferredOutput: AudioDeviceInfo? = null, preferredInput: AudioDeviceInfo? = null): Boolean {
+        if (captureJob?.isActive == true && _telemetry.value.isActive) return true
 
+        val myGen = generation.incrementAndGet()
         val minBufIn = AudioRecord.getMinBufferSize(sampleRate, channelConfigIn, encoding)
             .coerceAtLeast(4096)
         val bufferSize = max(minBufIn, 4096)
@@ -91,12 +113,12 @@ class MicrophoneEngine(
         }.getOrNull()
 
         if (record == null || record.state != AudioRecord.STATE_INITIALIZED) {
-            record?.release()
+            runCatching { record?.release() }
             _telemetry.value = MicTelemetry(
                 isActive = false,
                 error = "Impossible d'initialiser le microphone"
             )
-            return
+            return false
         }
 
         preferredInput?.let { runCatching { record.preferredDevice = it } }
@@ -129,15 +151,27 @@ class MicrophoneEngine(
             }
         }
 
+        val startError = runCatching { record.startRecording() }.exceptionOrNull()
+        val isRecording = startError == null && record.recordingState == AudioRecord.RECORDSTATE_RECORDING
+        if (!isRecording) {
+            releaseHardware()
+            _telemetry.value = MicTelemetry(
+                isActive = false,
+                error = startError?.localizedMessage
+                    ?.let { "Microphone indisponible : $it" }
+                    ?: "Impossible de démarrer l'enregistrement micro"
+            )
+            return false
+        }
+
         val startedAt = SystemClock.elapsedRealtime()
-        record.startRecording()
         _telemetry.value = MicTelemetry(isActive = true, elapsedMs = 0L)
 
         captureJob = scope.launch {
             val buffer = ByteArray(bufferSize)
             try {
-                while (isActive && record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    val read = record.read(buffer, 0, buffer.size)
+                while (isActive && myGen == generation.get() && record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    val read = runCatching { record.read(buffer, 0, buffer.size) }.getOrDefault(-1)
                     if (read > 0) {
                         var sumSquares = 0.0
                         val sampleCount = read / 2
@@ -163,14 +197,15 @@ class MicrophoneEngine(
                         val db = if (rms > 1e-6) (20.0 * log10(rms)).toFloat().coerceIn(-60f, 0f) else -60f
                         val normalized = ((db + 54f) / 54f).coerceIn(0f, 1f)
 
-                        _telemetry.value = MicTelemetry(
-                            isActive = true,
-                            levelNormalized = normalized,
-                            levelDb = db,
-                            elapsedMs = SystemClock.elapsedRealtime() - startedAt
-                        )
-
-                        onPcmFrame(buffer, read)
+                        if (myGen == generation.get()) {
+                            _telemetry.value = MicTelemetry(
+                                isActive = true,
+                                levelNormalized = normalized,
+                                levelDb = db,
+                                elapsedMs = SystemClock.elapsedRealtime() - startedAt
+                            )
+                            onPcmFrame(buffer, read)
+                        }
 
                         if (monitorEnabled) {
                             runCatching { monitorTrack?.write(buffer, 0, read) }
@@ -180,13 +215,17 @@ class MicrophoneEngine(
                     }
                 }
             } finally {
-                releaseHardware()
-                _telemetry.value = MicTelemetry(isActive = false, levelNormalized = 0f, levelDb = -60f)
+                if (myGen == generation.get()) {
+                    releaseHardware()
+                    _telemetry.value = MicTelemetry(isActive = false, levelNormalized = 0f, levelDb = -60f)
+                }
             }
         }
+        return true
     }
 
     fun stop() {
+        generation.incrementAndGet()
         captureJob?.cancel()
         captureJob = null
         releaseHardware()

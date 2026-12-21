@@ -9,7 +9,6 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
-import android.provider.Settings
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -18,6 +17,8 @@ import com.example.model.AudioSourceType
 import com.example.model.AudioTrackItem
 import com.example.model.ConnectionState
 import com.example.model.IcecastConfig
+import com.example.model.JingleAccent
+import com.example.model.JingleItem
 import com.example.model.LocalServerConfig
 import com.example.model.MixerState
 import com.example.model.MusicFolderItem
@@ -26,16 +27,10 @@ import com.example.model.RadioUiState
 import com.example.model.StudioTab
 import com.example.model.TalkMode
 import com.example.model.TalkState
-import com.example.radio.AudioRoutingManager
-import com.example.radio.ExternalMediaBridge
-import com.example.radio.ExternalStreamPcmRelay
+import com.example.radio.BroadcastServiceHost
 import com.example.radio.FolderScanner
-import com.example.radio.LocalPcmDecoder
 import com.example.radio.MetadataFormatter
-import com.example.radio.MicrophoneEngine
 import com.example.radio.RadioBroadcastService
-import com.example.radio.RadioPlayerEngine
-import com.example.radio.WebradioStreamEngine
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -44,30 +39,33 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlin.math.cos
-import kotlin.math.sin
 
 class RadioViewModel(application: Application) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
     private val repository = RadioPreferencesRepository(appContext)
-    private val routingManager = AudioRoutingManager(appContext)
-    private val streamEngine = WebradioStreamEngine(appContext)
+    private val engines = BroadcastServiceHost.getOrCreate(appContext)
+    private val routingManager get() = engines.routingManager
+    private val streamEngine get() = engines.streamEngine
     private val audioManager = appContext.getSystemService(AudioManager::class.java)
+    private val micEngine get() = engines.micEngine
+    private val jingleEngine get() = engines.jingleEngine
+    private val localPcmDecoder get() = engines.localPcmDecoder
+    private val externalStreamRelay get() = engines.externalStreamRelay
+    private val playerEngine get() = engines.playerEngine
 
-    private val micEngine = MicrophoneEngine { data, len ->
-        streamEngine.pushMicPcmBytes(data, len)
-    }
+    private val _uiState = MutableStateFlow(RadioUiState())
+    val uiState: StateFlow<RadioUiState> = _uiState.asStateFlow()
 
-    private val localPcmDecoder = LocalPcmDecoder(appContext) { samples, count ->
-        streamEngine.pushMusicPcmShorts(samples, count)
-    }
+    private var armedViaTrackEnd: Boolean = false
+    private var bannerJob: Job? = null
+    private var musicEnergyJob: Job? = null
+    private var metadataClockJob: Job? = null
+    private var focusRequest: AudioFocusRequest? = null
+    private var lastMetadataSent: String = ""
 
-    private val externalStreamRelay = ExternalStreamPcmRelay(
-        onPcmFrame = { samples, count ->
-            streamEngine.pushMusicPcmShorts(samples, count)
-        },
-        onMetadataUpdate = { title, artist ->
+    init {
+        engines.onExternalRelayMetadata = { title, artist ->
             viewModelScope.launch {
                 val state = _uiState.value
                 if (state.activeSource == AudioSourceType.EXTERNAL_STREAM) {
@@ -83,40 +81,38 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                     refreshFormattedMetadata(forceSend = true)
                 }
             }
-        },
-        onError = { msg ->
+        }
+        engines.onExternalRelayError = { msg ->
             viewModelScope.launch { showBanner(msg) }
         }
-    )
-
-    private val playerEngine = RadioPlayerEngine(
-        context = appContext,
-        onTrackCompleted = { handleLocalTrackEnded() },
-        onPlaybackError = { msg -> showBanner(msg) }
-    )
-
-    private val _uiState = MutableStateFlow(RadioUiState())
-    val uiState: StateFlow<RadioUiState> = _uiState.asStateFlow()
-
-    private var armedExternalTrackId: String = ""
-    private var armedViaTrackEnd: Boolean = false
-    private var bannerJob: Job? = null
-    private var musicEnergyJob: Job? = null
-    private var metadataClockJob: Job? = null
-    private var focusRequest: AudioFocusRequest? = null
-    private var lastMetadataSent: String = ""
-
-    init {
-        RadioBroadcastService.onStopRequested = {
-            viewModelScope.launch { stopAllBroadcast() }
+        engines.onLocalTrackCompleted = { handleLocalTrackEnded() }
+        engines.onPlaybackError = { msg ->
+            viewModelScope.launch { showBanner(msg) }
         }
 
-        routingManager.start()
+        RadioBroadcastService.onStopRequested = {
+            viewModelScope.launch {
+                abandonAudioFocus()
+                _uiState.update {
+                    it.copy(
+                        talkState = TalkState.IDLE,
+                        isVoiceOverActive = false,
+                        isMasterOnAir = false
+                    )
+                }
+                showBanner("Diffusion arrêtée")
+            }
+        }
+
+        engines.ensureRoutingStarted()
         streamEngine.refreshLocalIp()
         refreshPermissions()
 
         viewModelScope.launch {
+            repository.migrateLegacySecretsIfNeeded()
             val saved = repository.stateFlow.first()
+            val iceLive = streamEngine.icecastState.value is ConnectionState.Live
+            val localLive = streamEngine.localServerState.value is ConnectionState.Live
             _uiState.update { state ->
                 val defaultOutSet = state.selectedOutputDeviceId?.let { setOf(it) } ?: emptySet()
                 state.copy(
@@ -125,11 +121,14 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                     settings = saved.settings,
                     mixer = saved.mixer.copy(
                         selectedMicInputId = state.inputDevices.firstOrNull { it.isActive }?.id,
-                        enabledOutputDeviceIds = if (saved.mixer.enabledOutputDeviceIds.isEmpty()) defaultOutSet else saved.mixer.enabledOutputDeviceIds
+                        enabledOutputDeviceIds = if (saved.mixer.enabledOutputDeviceIds.isEmpty()) defaultOutSet else saved.mixer.enabledOutputDeviceIds,
+                        webRadioOutputEnabled = iceLive,
+                        localWifiOutputEnabled = localLive
                     ),
                     localFolders = saved.localFolders,
                     localQueue = saved.localQueue,
                     savedStreams = saved.savedStreams,
+                    jingles = saved.jingles,
                     activeSource = saved.lastSource,
                     talkMode = saved.talkMode
                 )
@@ -139,9 +138,9 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         observeRouting()
-        observeExternalMedia()
         observePlayerMedia()
         observeExternalRelayState()
+        observeJingles()
         observeMicTelemetry()
         observeStreamEngine()
         startMusicMeterTicker()
@@ -167,10 +166,14 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
             routingManager.devices.collect { devices ->
                 val activeId = routingManager.selectedDeviceId.value
                 _uiState.update { state ->
-                    val validEnabled = state.mixer.enabledOutputDeviceIds
-                        .filter { id -> devices.any { it.id == id } }
-                        .toSet()
-                        .ifEmpty { activeId?.let { setOf(it) } ?: emptySet() }
+                    val validEnabled = if (state.settings.phoneOutputEnabled) {
+                        state.mixer.enabledOutputDeviceIds
+                            .filter { id -> devices.any { it.id == id } }
+                            .toSet()
+                            .ifEmpty { activeId?.let { setOf(it) } ?: emptySet() }
+                    } else {
+                        emptySet()
+                    }
                     state.copy(
                         outputDevices = devices,
                         selectedOutputDeviceId = activeId,
@@ -180,38 +183,19 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                 val activeInfo = routingManager.getAudioDeviceInfo(activeId)
                 playerEngine.setPreferredOutputDevice(activeInfo)
                 externalStreamRelay.setPreferredOutputDevice(activeInfo)
+                jingleEngine.setPreferredOutputDevice(activeInfo)
             }
         }
     }
 
-    private fun observeExternalMedia() {
+    private fun observeJingles() {
         viewModelScope.launch {
-            ExternalMediaBridge.nowPlaying.collect { extInfo ->
-                val state = _uiState.value
-                if (state.activeSource == AudioSourceType.DEVICE_MEDIA &&
-                    (state.talkState != TalkState.LIVE_MIC || state.isVoiceOverActive)
-                ) {
-                    _uiState.update { it.copy(nowPlaying = extInfo) }
-                    refreshFormattedMetadata(forceSend = false)
-                }
-
-                if (state.activeSource == AudioSourceType.DEVICE_MEDIA &&
-                    state.talkState == TalkState.ARMED_END_OF_TRACK
-                ) {
-                    val leadMs = state.settings.leadTimeSeconds * 1000L
-                    val trackChanged = armedExternalTrackId.isNotBlank() &&
-                        extInfo.trackId.isNotBlank() &&
-                        extInfo.trackId != armedExternalTrackId
-                    val nearEnd = extInfo.durationMs > 5000L &&
-                        extInfo.positionMs > 1000L &&
-                        extInfo.remainingMs <= leadMs
-                    val stoppedPlaying = !extInfo.isPlaying && !extInfo.isBuffering &&
-                        armedExternalTrackId.isNotBlank()
-
-                    if (trackChanged || nearEnd || stoppedPlaying) {
-                        armedViaTrackEnd = true
-                        triggerLiveMicrophoneNow(pauseExternal = true, useFade = false, voiceOver = false)
-                    }
+            jingleEngine.playbackState.collect { jState ->
+                _uiState.update {
+                    it.copy(
+                        activeJingleIds = jState.activeIds,
+                        jingleProgressById = jState.progressById
+                    )
                 }
             }
         }
@@ -236,7 +220,6 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                 ) {
                     armedViaTrackEnd = true
                     triggerLiveMicrophoneNow(
-                        pauseExternal = false,
                         useFade = state.settings.duckingFadeEnabled,
                         voiceOver = false
                     )
@@ -291,6 +274,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                     current.copy(
                         icecastConnection = st,
                         isMasterOnAir = onAir,
+                        telemetry = current.telemetry.copy(icecastConnected = st is ConnectionState.Live),
                         mixer = if (st is ConnectionState.Live) current.mixer.copy(webRadioOutputEnabled = true) else current.mixer
                     )
                 }
@@ -319,7 +303,19 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             streamEngine.listenersCount.collect { count ->
-                _uiState.update { it.copy(telemetry = it.telemetry.copy(connectedListeners = count)) }
+                _uiState.update {
+                    it.copy(
+                        telemetry = it.telemetry.copy(
+                            connectedListeners = count,
+                            localListeners = count
+                        )
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
+            streamEngine.activeCodecLabel.collect { label ->
+                _uiState.update { it.copy(telemetry = it.telemetry.copy(activeCodecLabel = label)) }
             }
         }
         viewModelScope.launch {
@@ -345,26 +341,28 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+        viewModelScope.launch {
+            streamEngine.musicLevelNormalized.collect { level ->
+                _uiState.update { state ->
+                    state.copy(telemetry = state.telemetry.copy(musicLevelNormalized = level))
+                }
+            }
+        }
+        viewModelScope.launch {
+            streamEngine.musicDb.collect { db ->
+                _uiState.update { state ->
+                    state.copy(telemetry = state.telemetry.copy(musicDb = db))
+                }
+            }
+        }
     }
 
     private fun startMusicMeterTicker() {
+        // Real PCM metering is pushed by WebradioStreamEngine; this job only decays idle meters to 0.
         musicEnergyJob = viewModelScope.launch {
-            var phase = 0f
             while (true) {
-                val state = _uiState.value
-                val musicActive = state.nowPlaying.isPlaying &&
-                    (state.talkState != TalkState.LIVE_MIC || state.isVoiceOverActive)
-                val baseGain = state.mixer.effectiveVolumeFor(state.activeSource)
-                val gainFactor = if (state.isVoiceOverActive) baseGain * state.settings.talkOverDuckVolume else baseGain
-                val target = if (musicActive && gainFactor > 0.01f) {
-                    phase += 0.45f
-                    val base = 0.56f + 0.2f * sin(phase) + 0.14f * cos(phase * 1.7f)
-                    (base * gainFactor).coerceIn(0.08f, 0.96f)
-                } else {
-                    0f
-                }
-                _uiState.update { it.copy(telemetry = it.telemetry.copy(musicLevelNormalized = target)) }
-                delay(110L)
+                streamEngine.decayMusicMeterIfIdle()
+                delay(200L)
             }
         }
     }
@@ -425,7 +423,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         micEngine.setMuted(m.micMuted || m.masterMuted)
         micEngine.setMonitorEnabled(state.settings.micMonitorEnabled)
 
-        val localOutOn = m.enabledOutputDeviceIds.isNotEmpty()
+        val localOutOn = state.settings.phoneOutputEnabled && m.enabledOutputDeviceIds.isNotEmpty()
         val effVol = m.effectiveVolumeFor(state.activeSource)
         playerEngine.setLocalOutputEnabled(localOutOn)
         playerEngine.setBaseVolume(effVol)
@@ -437,6 +435,8 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         externalStreamRelay.setDuckMultiplier(
             if (state.isVoiceOverActive) state.settings.talkOverDuckVolume else 1.0f
         )
+        jingleEngine.setLocalOutputEnabled(localOutOn)
+        jingleEngine.setMasterJingleVolume(m.effectiveJingleVolume)
     }
 
     private fun updateMixer(persist: Boolean = true, transform: (MixerState) -> MixerState) {
@@ -474,22 +474,14 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleMusicSourceInMixer(source: AudioSourceType) {
-        val current = _uiState.value.mixer.enabledMusicSources
-        val nextSet = if (current.contains(source)) {
-            if (current.size > 1) current - source else current
-        } else {
-            current + source
-        }
-        updateMixer { it.copy(enabledMusicSources = nextSet) }
-        if (!current.contains(source)) selectSource(source)
-        else if (_uiState.value.activeSource == source && nextSet.isNotEmpty()) selectSource(nextSet.first())
+        updateMixer { it.copy(enabledMusicSources = setOf(source)) }
+        selectSource(source)
     }
 
     fun setMusicSourceVolume(source: AudioSourceType, volume: Float) {
         val v = volume.coerceIn(0f, 1f)
         updateMixer {
             when (source) {
-                AudioSourceType.DEVICE_MEDIA -> it.copy(deviceMusicVolume = v)
                 AudioSourceType.LOCAL_FILES -> it.copy(localFilesVolume = v)
                 AudioSourceType.EXTERNAL_STREAM -> it.copy(streamVolume = v)
             }
@@ -500,53 +492,136 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         updateMixer(persist = false) { it.copy(musicMuted = !it.musicMuted) }
     }
 
-    fun toggleOutputDeviceInMixer(deviceId: Int) {
-        val current = _uiState.value.mixer.enabledOutputDeviceIds
-        val nextSet = if (current.contains(deviceId)) {
-            if (current.size > 1 || _uiState.value.mixer.webRadioOutputEnabled || _uiState.value.mixer.localWifiOutputEnabled) {
-                current - deviceId
-            } else current
+    fun setJingleVolume(volume: Float) {
+        updateMixer { it.copy(jingleVolume = volume.coerceIn(0f, 1.5f), jingleMuted = volume <= 0.01f) }
+    }
+
+    fun toggleJingleMute() {
+        updateMixer(persist = false) { it.copy(jingleMuted = !it.jingleMuted) }
+    }
+
+    fun setPhoneOutputEnabled(enabled: Boolean) {
+        val nextSettings = _uiState.value.settings.copy(phoneOutputEnabled = enabled)
+        val devices = _uiState.value.outputDevices
+        val fallbackId = _uiState.value.selectedOutputDeviceId ?: devices.firstOrNull()?.id
+        val nextSet = if (enabled) {
+            _uiState.value.mixer.enabledOutputDeviceIds
+                .ifEmpty { fallbackId?.let { setOf(it) } ?: emptySet() }
         } else {
-            current + deviceId
+            emptySet()
         }
-        val activeTarget = if (nextSet.contains(deviceId)) deviceId else nextSet.firstOrNull() ?: deviceId
-        val info = routingManager.selectDevice(activeTarget)
+        val info = nextSet.firstOrNull()?.let { routingManager.selectDevice(it) }
         playerEngine.setPreferredOutputDevice(info)
         externalStreamRelay.setPreferredOutputDevice(info)
-        updateMixer { it.copy(enabledOutputDeviceIds = nextSet) }
+        jingleEngine.setPreferredOutputDevice(info)
+
+        _uiState.update {
+            it.copy(
+                settings = nextSettings,
+                mixer = it.mixer.copy(enabledOutputDeviceIds = nextSet)
+            )
+        }
+        applyMixerToEngines()
+        viewModelScope.launch { repository.saveSettings(nextSettings) }
+        showBanner(if (enabled) "Sortie du téléphone activée" else "Sortie du téléphone désactivée")
+    }
+
+    fun toggleOutputDeviceInMixer(deviceId: Int) {
+        val current = _uiState.value.mixer.enabledOutputDeviceIds
+        val disabling = current.contains(deviceId) && _uiState.value.settings.phoneOutputEnabled
+        val nextSet = if (disabling) emptySet() else setOf(deviceId)
+        val nextSettings = _uiState.value.settings.copy(phoneOutputEnabled = !disabling)
+        val activeTarget = nextSet.firstOrNull()
+        val info = activeTarget?.let { routingManager.selectDevice(it) }
+        playerEngine.setPreferredOutputDevice(info)
+        externalStreamRelay.setPreferredOutputDevice(info)
+        jingleEngine.setPreferredOutputDevice(info)
+        _uiState.update {
+            it.copy(
+                settings = nextSettings,
+                mixer = it.mixer.copy(enabledOutputDeviceIds = nextSet)
+            )
+        }
+        applyMixerToEngines()
+        viewModelScope.launch {
+            repository.saveSettings(nextSettings)
+            repository.saveMixer(_uiState.value.mixer)
+        }
         val name = _uiState.value.outputDevices.firstOrNull { it.id == deviceId }?.name ?: "Sortie audio"
-        val verb = if (nextSet.contains(deviceId)) "activée" else "désactivée"
+        val verb = if (nextSet.contains(deviceId)) "sélectionnée" else "désactivée"
         showBanner("Sortie « $name » $verb")
     }
 
     fun toggleWebRadioOutputInMixer() {
-        val enable = !_uiState.value.mixer.webRadioOutputEnabled
-        updateMixer { it.copy(webRadioOutputEnabled = enable) }
-        if (enable) {
-            streamEngine.startIcecast(_uiState.value.icecastConfig)
-            startForegroundService()
-        } else {
-            streamEngine.stopIcecast()
-            stopServiceIfIdle()
-        }
+        toggleIcecastBroadcast()
     }
 
     fun toggleLocalWifiOutputInMixer() {
-        val enable = !_uiState.value.mixer.localWifiOutputEnabled
-        updateMixer { it.copy(localWifiOutputEnabled = enable) }
-        if (enable) {
-            streamEngine.startLocalServer(_uiState.value.localServerConfig)
-            startForegroundService()
-        } else {
+        toggleLocalServerBroadcast()
+    }
+
+    /**
+     * One-tap Go Live / Stop from the Studio screen.
+     * Starts only the broadcast targets selected in Settings > Diffusion.
+     */
+    fun toggleMasterBroadcast() {
+        val state = _uiState.value
+        val iceActive = state.icecastConnection is ConnectionState.Live ||
+            state.icecastConnection is ConnectionState.Connecting
+        val localActive = state.localServerConnection is ConnectionState.Live ||
+            state.localServerConnection is ConnectionState.Connecting
+
+        if (iceActive || localActive) {
+            streamEngine.stopIcecast()
             streamEngine.stopLocalServer()
+            updateMixer { it.copy(webRadioOutputEnabled = false, localWifiOutputEnabled = false) }
             stopServiceIfIdle()
+            showBanner("Diffusion arrêtée")
+            return
         }
+
+        val wantLocal = state.settings.broadcastLocalWifiEnabled
+        val wantIce = state.settings.broadcastIcecastEnabled
+        val hasIcecastHost = state.icecastConfig.host.isNotBlank()
+
+        if (!wantLocal && !wantIce) {
+            showBanner("Sélectionnez une sortie dans Réglages > Diffusion")
+            return
+        }
+        if (wantIce && !hasIcecastHost && !wantLocal) {
+            showBanner("Configurez l'adresse du serveur Icecast dans Réglages > Diffusion")
+            return
+        }
+
+        val startLocal = wantLocal
+        val startIce = wantIce && hasIcecastHost
+
+        if (startLocal) {
+            updateMixer { it.copy(localWifiOutputEnabled = true) }
+            streamEngine.startLocalServer(state.localServerConfig)
+        }
+        if (startIce) {
+            updateMixer { it.copy(webRadioOutputEnabled = true) }
+            streamEngine.startIcecast(state.icecastConfig)
+        }
+        startForegroundService()
+
+        val message = when {
+            startLocal && startIce -> "Diffusion lancée (Wi-Fi + Webradio)"
+            startIce -> "Diffusion webradio lancée"
+            wantIce && !hasIcecastHost -> "Wi-Fi lancé (Icecast non configuré)"
+            else -> "Diffusion Wi-Fi lancée"
+        }
+        showBanner(message)
     }
 
     fun openLocalStreamInBrowser() {
-        val port = _uiState.value.localServerConfig.port
+        val cfg = _uiState.value.localServerConfig
         val ip = _uiState.value.telemetry.localServerIp ?: "127.0.0.1"
-        val url = "http://$ip:$port"
+        val tokenSuffix = if (cfg.requireAuth && cfg.authToken.isNotBlank()) {
+            "?token=${Uri.encode(cfg.authToken)}"
+        } else ""
+        val url = "http://$ip:${cfg.port}$tokenSuffix"
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
@@ -563,7 +638,6 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshPermissions() {
-        val hasNotif = ExternalMediaBridge.hasNotificationListenerPermission(appContext)
         val hasMic = ContextCompat.checkSelfPermission(
             appContext, Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
@@ -576,7 +650,6 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         streamEngine.refreshLocalIp()
         _uiState.update {
             it.copy(
-                hasNotificationAccess = hasNotif,
                 hasMicPermission = hasMic,
                 hasBluetoothPermission = hasBt
             )
@@ -589,43 +662,22 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectSource(source: AudioSourceType) {
         if (_uiState.value.activeSource == source) return
-        if (source == AudioSourceType.DEVICE_MEDIA) {
+        if (source == AudioSourceType.EXTERNAL_STREAM) {
             playerEngine.stop()
             localPcmDecoder.stop()
-            externalStreamRelay.stop()
-            streamEngine.clearMusicBuffer()
-            _uiState.update {
-                it.copy(
-                    activeSource = source,
-                    nowPlaying = ExternalMediaBridge.nowPlaying.value,
-                    mixer = it.mixer.copy(enabledMusicSources = it.mixer.enabledMusicSources + source)
-                )
-            }
         } else {
-            if (source == AudioSourceType.EXTERNAL_STREAM) {
-                playerEngine.stop()
-                localPcmDecoder.stop()
-            } else {
-                externalStreamRelay.stop()
-            }
-            _uiState.update {
-                it.copy(
-                    activeSource = source,
-                    nowPlaying = playerEngine.nowPlaying.value.copy(sourceType = source),
-                    mixer = it.mixer.copy(enabledMusicSources = it.mixer.enabledMusicSources + source)
-                )
-            }
+            externalStreamRelay.stop()
+        }
+        _uiState.update {
+            it.copy(
+                activeSource = source,
+                nowPlaying = playerEngine.nowPlaying.value.copy(sourceType = source),
+                mixer = it.mixer.copy(enabledMusicSources = setOf(source))
+            )
         }
         applyMixerToEngines()
         refreshFormattedMetadata(forceSend = false)
         viewModelScope.launch { repository.saveLastSource(source) }
-    }
-
-    fun openNotificationListenerSettings() {
-        val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        runCatching { appContext.startActivity(intent) }
     }
 
     fun openBluetoothSettings() = routingManager.openBluetoothSettings()
@@ -761,7 +813,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                     trackId = track.id,
                     isBuffering = true
                 ),
-                mixer = it.mixer.copy(enabledMusicSources = it.mixer.enabledMusicSources + AudioSourceType.LOCAL_FILES)
+                mixer = it.mixer.copy(enabledMusicSources = setOf(AudioSourceType.LOCAL_FILES))
             )
         }
         applyMixerToEngines()
@@ -791,6 +843,49 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(savedStreams = updated) }
         viewModelScope.launch { repository.saveExternalStreams(updated) }
         showBanner("« ${item.title} » ajoutée")
+    }
+
+    fun updateExternalStream(streamId: String, name: String, url: String, genre: String) {
+        val trimmedUrl = url.trim()
+        if (trimmedUrl.isBlank() || (!trimmedUrl.startsWith("http://") && !trimmedUrl.startsWith("https://"))) {
+            showBanner("URL invalide : utilisez http:// ou https://")
+            return
+        }
+        val current = _uiState.value.savedStreams.firstOrNull { it.id == streamId } ?: return
+        val trimmedName = name.trim().ifBlank { current.title }
+        val trimmedGenre = genre.trim()
+        val updatedItem = current.copy(
+            uriString = trimmedUrl,
+            title = trimmedName,
+            artist = trimmedGenre.ifBlank { "Webradio" },
+            genre = trimmedGenre
+        )
+        val updatedList = _uiState.value.savedStreams.map { if (it.id == streamId) updatedItem else it }
+        val isCurrent = _uiState.value.currentStreamId == streamId &&
+            _uiState.value.activeSource == AudioSourceType.EXTERNAL_STREAM
+        val urlChanged = current.uriString != trimmedUrl
+
+        _uiState.update { state ->
+            state.copy(
+                savedStreams = updatedList,
+                nowPlaying = if (isCurrent) {
+                    state.nowPlaying.copy(
+                        title = updatedItem.title,
+                        artist = updatedItem.artist
+                    )
+                } else state.nowPlaying
+            )
+        }
+        viewModelScope.launch { repository.saveExternalStreams(updatedList) }
+
+        if (isCurrent) {
+            if (urlChanged && _uiState.value.nowPlaying.isPlaying) {
+                playExternalStream(updatedItem)
+            } else {
+                refreshFormattedMetadata(forceSend = true)
+            }
+        }
+        showBanner("« ${updatedItem.title} » modifiée")
     }
 
     fun removeExternalStream(streamId: String) {
@@ -831,7 +926,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                     artworkBitmap = null,
                     trackId = stream.id
                 ),
-                mixer = it.mixer.copy(enabledMusicSources = it.mixer.enabledMusicSources + AudioSourceType.EXTERNAL_STREAM)
+                mixer = it.mixer.copy(enabledMusicSources = setOf(AudioSourceType.EXTERNAL_STREAM))
             )
         }
         applyMixerToEngines()
@@ -841,13 +936,70 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         updateForegroundServiceNotification()
     }
 
+    // --- Jingles / Soundboard ---
+
+    fun addJingleUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            val accents = JingleAccent.entries
+            val existingCount = _uiState.value.jingles.size
+            val added = mutableListOf<JingleItem>()
+            uris.forEachIndexed { idx, uri ->
+                runCatching {
+                    appContext.contentResolver.takePersistableUriPermission(
+                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+                val (name, durationMs) = jingleEngine.extractJingleMetadata(uri)
+                added.add(
+                    JingleItem(
+                        id = "jingle_${System.currentTimeMillis()}_${idx}_${uri.toString().hashCode()}",
+                        name = name,
+                        uriString = uri.toString(),
+                        durationMs = durationMs,
+                        accent = accents[(existingCount + idx) % accents.size]
+                    )
+                )
+            }
+            val updated = (_uiState.value.jingles + added).distinctBy { it.uriString.ifBlank { it.id } }
+            _uiState.update { it.copy(jingles = updated) }
+            repository.saveJingles(updated)
+            showBanner("${added.size} jingle(s) ajouté(s)")
+        }
+    }
+
+    fun triggerJingle(jingle: JingleItem) {
+        applyMixerToEngines()
+        jingleEngine.triggerOrStop(jingle) { errMsg ->
+            showBanner(errMsg)
+        }
+    }
+
+    fun stopAllJingles() {
+        jingleEngine.stopAll()
+    }
+
+    fun removeJingle(jingleId: String) {
+        jingleEngine.evict(jingleId)
+        val updated = _uiState.value.jingles.filterNot { it.id == jingleId }
+        _uiState.update { it.copy(jingles = updated) }
+        viewModelScope.launch { repository.saveJingles(updated) }
+        showBanner("Jingle retiré")
+    }
+
+    fun renameJingle(jingleId: String, newName: String) {
+        val trimmed = newName.trim().take(28)
+        if (trimmed.isBlank()) return
+        val updated = _uiState.value.jingles.map {
+            if (it.id == jingleId) it.copy(name = trimmed) else it
+        }
+        _uiState.update { it.copy(jingles = updated) }
+        viewModelScope.launch { repository.saveJingles(updated) }
+    }
+
     fun togglePlayPause() {
         val state = _uiState.value
         when (state.activeSource) {
-            AudioSourceType.DEVICE_MEDIA -> {
-                if (state.nowPlaying.isPlaying) ExternalMediaBridge.pauseExternal()
-                else ExternalMediaBridge.playExternal()
-            }
             AudioSourceType.LOCAL_FILES -> {
                 if (state.currentLocalIndex == -1 && state.localQueue.isNotEmpty()) playLocalTrackAt(0)
                 else {
@@ -871,7 +1023,6 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     fun skipNext() {
         val state = _uiState.value
         when (state.activeSource) {
-            AudioSourceType.DEVICE_MEDIA -> ExternalMediaBridge.skipNextExternal()
             AudioSourceType.LOCAL_FILES -> {
                 if (state.localQueue.isNotEmpty()) {
                     playLocalTrackAt((state.currentLocalIndex + 1) % state.localQueue.size)
@@ -889,7 +1040,6 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     fun skipPrevious() {
         val state = _uiState.value
         when (state.activeSource) {
-            AudioSourceType.DEVICE_MEDIA -> ExternalMediaBridge.skipPreviousExternal()
             AudioSourceType.LOCAL_FILES -> {
                 if (state.localQueue.isNotEmpty()) {
                     val prev = if (state.currentLocalIndex <= 0) state.localQueue.lastIndex else state.currentLocalIndex - 1
@@ -909,6 +1059,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     fun seekTo(positionMs: Long) {
         if (_uiState.value.activeSource == AudioSourceType.LOCAL_FILES) {
             playerEngine.seekTo(positionMs)
+            localPcmDecoder.seekTo(positionMs)
         }
     }
 
@@ -928,22 +1079,19 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                 if (state.talkMode == TalkMode.VOICE_OVER) {
                     armedViaTrackEnd = false
                     triggerLiveMicrophoneNow(
-                        pauseExternal = false,
                         useFade = true,
                         voiceOver = true
                     )
                 } else {
                     val np = state.nowPlaying
-                    val isTrackActive = np.isPlaying && (np.durationMs > 0L || state.activeSource == AudioSourceType.DEVICE_MEDIA)
+                    val isTrackActive = np.isPlaying && np.durationMs > 0L
                     if (isTrackActive) {
-                        armedExternalTrackId = np.trackId
                         armedViaTrackEnd = false
                         _uiState.update { it.copy(talkState = TalkState.ARMED_END_OF_TRACK) }
                         showBanner("Votre micro s'ouvrira à la fin du titre")
                     } else {
                         armedViaTrackEnd = false
                         triggerLiveMicrophoneNow(
-                            pauseExternal = state.activeSource == AudioSourceType.DEVICE_MEDIA,
                             useFade = state.settings.duckingFadeEnabled,
                             voiceOver = false
                         )
@@ -951,7 +1099,6 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             TalkState.ARMED_END_OF_TRACK -> {
-                armedExternalTrackId = ""
                 armedViaTrackEnd = false
                 _uiState.update { it.copy(talkState = TalkState.IDLE) }
                 showBanner("Prise de parole annulée")
@@ -975,7 +1122,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         armedViaTrackEnd = false
-        triggerLiveMicrophoneNow(pauseExternal = false, useFade = true, voiceOver = true)
+        triggerLiveMicrophoneNow(useFade = true, voiceOver = true)
     }
 
     /**
@@ -993,7 +1140,6 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         }
         armedViaTrackEnd = false
         triggerLiveMicrophoneNow(
-            pauseExternal = state.activeSource == AudioSourceType.DEVICE_MEDIA,
             useFade = state.settings.duckingFadeEnabled,
             voiceOver = false
         )
@@ -1003,7 +1149,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         val state = _uiState.value
         if (state.talkState == TalkState.ARMED_END_OF_TRACK) {
             armedViaTrackEnd = true
-            triggerLiveMicrophoneNow(pauseExternal = false, useFade = false, voiceOver = false)
+            triggerLiveMicrophoneNow(useFade = false, voiceOver = false)
             return
         }
         if (state.settings.autoAdvancePlaylist && state.localQueue.isNotEmpty()) {
@@ -1013,7 +1159,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun triggerLiveMicrophoneNow(pauseExternal: Boolean, useFade: Boolean, voiceOver: Boolean) {
+    private fun triggerLiveMicrophoneNow(useFade: Boolean, voiceOver: Boolean) {
         val state = _uiState.value
         if (state.talkState == TalkState.LIVE_MIC) return
         _uiState.update { it.copy(isTransitioningCue = true) }
@@ -1022,19 +1168,47 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
             if (!voiceOver) requestAudioFocus()
             val outInfo = routingManager.getAudioDeviceInfo(_uiState.value.selectedOutputDeviceId)
             val inInfo = routingManager.getInputDeviceInfo(_uiState.value.mixer.selectedMicInputId)
-            _uiState.update {
-                it.copy(
-                    talkState = TalkState.LIVE_MIC,
-                    isVoiceOverActive = voiceOver,
-                    isTransitioningCue = false
-                )
-            }
             applyMixerToEngines()
-            micEngine.start(preferredOutput = outInfo, preferredInput = inInfo)
-            refreshFormattedMetadata(forceSend = true)
-            updateForegroundServiceNotification()
-            if (voiceOver) {
-                showBanner("Micro ouvert sur la musique (Voice-Over)")
+            val started = micEngine.start(preferredOutput = outInfo, preferredInput = inInfo)
+            val nextState = com.example.radio.MicStateTransitions.afterStartAttempt(started)
+            if (!started) {
+                if (!voiceOver) abandonAudioFocus()
+                // Restore ducking/pause state cleanly when microphone fails to open
+                when {
+                    voiceOver && state.activeSource == AudioSourceType.LOCAL_FILES -> {
+                        playerEngine.unduckAfterVoiceOver(state.settings.talkOverDuckVolume)
+                    }
+                    voiceOver && state.activeSource == AudioSourceType.EXTERNAL_STREAM -> {
+                        externalStreamRelay.setDuckMultiplier(1.0f)
+                    }
+                    state.activeSource == AudioSourceType.EXTERNAL_STREAM -> externalStreamRelay.setPaused(false)
+                    state.activeSource == AudioSourceType.LOCAL_FILES -> {
+                        playerEngine.resumeAfterMicrophone(fade = false)
+                        localPcmDecoder.setPaused(false)
+                    }
+                }
+                _uiState.update {
+                    it.copy(
+                        talkState = nextState,
+                        isVoiceOverActive = false,
+                        isTransitioningCue = false
+                    )
+                }
+                applyMixerToEngines()
+                showBanner(micEngine.telemetry.value.error ?: "Impossible de démarrer le microphone")
+            } else {
+                _uiState.update {
+                    it.copy(
+                        talkState = nextState,
+                        isVoiceOverActive = voiceOver,
+                        isTransitioningCue = false
+                    )
+                }
+                refreshFormattedMetadata(forceSend = true)
+                updateForegroundServiceNotification()
+                if (voiceOver) {
+                    showBanner("Micro ouvert sur la musique (Voice-Over)")
+                }
             }
         }
 
@@ -1047,9 +1221,6 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
             } else if (state.activeSource == AudioSourceType.EXTERNAL_STREAM) {
                 externalStreamRelay.setDuckMultiplier(state.settings.talkOverDuckVolume)
             }
-            startMicBlock()
-        } else if (pauseExternal) {
-            ExternalMediaBridge.pauseExternal()
             startMicBlock()
         } else if (state.activeSource == AudioSourceType.EXTERNAL_STREAM) {
             externalStreamRelay.setPaused(true)
@@ -1090,10 +1261,8 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
             val current = _uiState.value
             val wasEndOfTrack = armedViaTrackEnd
             armedViaTrackEnd = false
-            armedExternalTrackId = ""
 
             when (current.activeSource) {
-                AudioSourceType.DEVICE_MEDIA -> ExternalMediaBridge.playExternal()
                 AudioSourceType.LOCAL_FILES -> {
                     if (wasEndOfTrack && current.localQueue.isNotEmpty()) {
                         val nextIdx = (current.currentLocalIndex + 1) % current.localQueue.size
@@ -1116,6 +1285,27 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
             refreshFormattedMetadata(forceSend = true)
             updateForegroundServiceNotification()
         }
+    }
+
+    fun updateRadioIdentity(name: String, genre: String, description: String) {
+        val nextIcecast = _uiState.value.icecastConfig.copy(
+            stationName = name,
+            stationGenre = genre,
+            stationDescription = description
+        )
+        val nextLocal = _uiState.value.localServerConfig.copy(stationName = name)
+        _uiState.update {
+            it.copy(
+                icecastConfig = nextIcecast,
+                localServerConfig = nextLocal
+            )
+        }
+        viewModelScope.launch {
+            repository.saveIcecastConfig(nextIcecast)
+            repository.saveLocalServerConfig(nextLocal)
+        }
+        refreshFormattedMetadata(forceSend = false)
+        updateForegroundServiceNotification()
     }
 
     fun updateIcecastConfig(config: IcecastConfig) {
@@ -1159,12 +1349,21 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stopAllBroadcast() {
         micEngine.stop()
+        jingleEngine.stopAll()
         localPcmDecoder.stop()
         externalStreamRelay.stop()
         playerEngine.stop()
+        streamEngine.clearJingleBuffer()
         streamEngine.stopAll()
         abandonAudioFocus()
-        _uiState.update { it.copy(talkState = TalkState.IDLE, isVoiceOverActive = false, isMasterOnAir = false) }
+        _uiState.update {
+            it.copy(
+                talkState = TalkState.IDLE,
+                isVoiceOverActive = false,
+                isMasterOnAir = false,
+                mixer = it.mixer.copy(webRadioOutputEnabled = false, localWifiOutputEnabled = false)
+            )
+        }
         RadioBroadcastService.stop(appContext)
         showBanner("Diffusion arrêtée")
     }
@@ -1196,12 +1395,15 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun startForegroundService() {
         val state = _uiState.value
+        val actuallyLive = state.icecastConnection is ConnectionState.Live ||
+            state.localServerConnection is ConnectionState.Live ||
+            state.talkState == TalkState.LIVE_MIC
         val subtitle = state.telemetry.formattedMetadata.ifBlank {
             if (state.talkState == TalkState.LIVE_MIC) "Micro ouvert" else state.nowPlaying.title
         }
         RadioBroadcastService.startOrUpdate(
             context = appContext,
-            title = "OnAir — EN DIRECT",
+            title = if (actuallyLive) "OnAir — EN DIRECT" else "OnAir — Connexion…",
             subtitle = subtitle,
             micActive = state.talkState == TalkState.LIVE_MIC && state.hasMicPermission
         )
@@ -1217,7 +1419,9 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     private fun stopServiceIfIdle() {
         val state = _uiState.value
         if (state.icecastConnection !is ConnectionState.Live &&
+            state.icecastConnection !is ConnectionState.Connecting &&
             state.localServerConnection !is ConnectionState.Live &&
+            state.localServerConnection !is ConnectionState.Connecting &&
             state.talkState != TalkState.LIVE_MIC
         ) {
             RadioBroadcastService.stop(appContext)
@@ -1250,12 +1454,11 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         musicEnergyJob?.cancel()
         metadataClockJob?.cancel()
         bannerJob?.cancel()
-        micEngine.stop()
-        localPcmDecoder.stop()
-        externalStreamRelay.stop()
-        playerEngine.release()
-        streamEngine.stopAll()
-        routingManager.stop()
+        // Do NOT stop live engines here: RadioBroadcastService owns their lifecycle while on air.
+        engines.onExternalRelayMetadata = null
+        engines.onExternalRelayError = null
+        engines.onLocalTrackCompleted = null
+        engines.onPlaybackError = null
         RadioBroadcastService.onStopRequested = null
         super.onCleared()
     }

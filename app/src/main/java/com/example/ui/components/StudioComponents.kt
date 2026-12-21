@@ -310,61 +310,48 @@ fun TalkControlHeroCard(
     val infinite = rememberInfiniteTransition(label = "mic_pulse")
     val pulseScale by infinite.animateFloat(
         initialValue = 1f,
-        targetValue = 1.09f,
+        targetValue = 1.08f,
         animationSpec = infiniteRepeatable(tween(900, easing = FastOutSlowInEasing), RepeatMode.Reverse),
         label = "pulse_scale"
     )
 
-    val (cardBorder, accent, dimBg, headline, subtitle, buttonLabel) = when (talkState) {
+    val (cardBorder, accent, dimBg, headline, buttonLabel) = when (talkState) {
         TalkState.IDLE -> if (talkMode == com.example.model.TalkMode.VOICE_OVER) {
             TalkCardVisuals(
                 border = StudioHairline,
                 accent = OnAirCrimson,
                 dimBg = OnAirCrimsonDim,
-                headline = "Parler sur la musique",
-                subtitle = "La musique reste en fond sonore (volume baissé) pendant que vous parlez, puis remonte ensuite.",
-                buttonLabel = "Ouvrir le micro (Voice-Over)"
+                headline = "Micro · Voice-Over",
+                buttonLabel = "Ouvrir micro"
             )
         } else {
             TalkCardVisuals(
                 border = StudioHairline,
                 accent = OnAirCrimson,
                 dimBg = OnAirCrimsonDim,
-                headline = "Prendre la parole",
-                subtitle = if (hasDuration) {
-                    "Votre micro s'ouvrira dès la fin du morceau, puis la musique repartira toute seule."
-                } else {
-                    "Parlez en direct au micro. La musique reprendra dès que vous aurez fini."
-                },
-                buttonLabel = "Parler à la fin du titre"
+                headline = if (hasDuration) "Micro · Fin du titre" else "Micro direct",
+                buttonLabel = "Fin du titre"
             )
         }
         TalkState.ARMED_END_OF_TRACK -> TalkCardVisuals(
             border = CueAmber,
             accent = CueAmber,
             dimBg = CueAmberDim,
-            headline = if (remainingMs > 0L) "Bientôt à vous (${formatDuration(remainingMs)})" else "Micro prévu à la fin du titre",
-            subtitle = "Préparez-vous, le micro s'ouvrira automatiquement dès que la chanson s'arrête.",
+            headline = if (remainingMs > 0L) "Programmé (${formatDuration(remainingMs)})" else "Fin du titre",
             buttonLabel = "Annuler"
         )
         TalkState.LIVE_MIC -> TalkCardVisuals(
             border = OnAirCrimson,
             accent = OnAirCrimson,
             dimBg = OnAirCrimsonDim,
-            headline = if (isVoiceOverActive) "Sur la musique · ${formatDuration(micElapsedMs)}" else "À vous · ${formatDuration(micElapsedMs)}",
-            subtitle = if (isVoiceOverActive) {
-                "Votre voix passe au-dessus de la musique. Appuyez pour remonter la musique."
-            } else {
-                "Votre micro est ouvert. Quand vous avez fini, appuyez pour relancer la musique."
-            },
-            buttonLabel = if (isVoiceOverActive) "Terminer et remonter la musique" else "Rendre l'antenne"
+            headline = if (isVoiceOverActive) "Voice-Over · ${formatDuration(micElapsedMs)}" else "À l'antenne · ${formatDuration(micElapsedMs)}",
+            buttonLabel = if (isVoiceOverActive) "Fermer" else "Rendre"
         )
         TalkState.RESUMING -> TalkCardVisuals(
             border = SignalEmerald,
             accent = SignalEmerald,
             dimBg = SignalEmeraldDim,
-            headline = "Retour de la musique…",
-            subtitle = "Le micro se ferme tranquillement.",
+            headline = "Reprise…",
             buttonLabel = "Reprise…"
         )
     }
@@ -374,110 +361,33 @@ fun TalkControlHeroCard(
     Surface(
         modifier = modifier.fillMaxWidth(),
         color = StudioRack,
-        shape = RoundedCornerShape(24.dp),
+        shape = RoundedCornerShape(22.dp),
         border = BorderStroke(if (talkState == TalkState.IDLE) 1.dp else 1.5.dp, cardBorder)
     ) {
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(
                     Brush.verticalGradient(
                         listOf(
-                            dimBg.copy(alpha = if (talkState == TalkState.IDLE) 0.18f else 0.65f),
+                            dimBg.copy(alpha = if (talkState == TalkState.IDLE) 0.14f else 0.5f),
                             StudioRack
                         )
                     )
                 )
-                .padding(20.dp)
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Column(
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Micro",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = StudioInkMuted
-                    )
-                    OnAirBadge(
-                        label = when (talkState) {
-                            TalkState.IDLE -> "En veille"
-                            TalkState.ARMED_END_OF_TRACK -> "Programmé"
-                            TalkState.LIVE_MIC -> if (isVoiceOverActive) "Voice-Over" else "En direct"
-                            TalkState.RESUMING -> "Reprise"
-                        },
-                        activeColor = when (talkState) {
-                            TalkState.IDLE -> StudioInkMuted
-                            TalkState.ARMED_END_OF_TRACK -> CueAmber
-                            TalkState.LIVE_MIC -> OnAirCrimsonGlow
-                            TalkState.RESUMING -> SignalEmerald
-                        },
-                        backgroundColor = when (talkState) {
-                            TalkState.IDLE -> StudioRackElevated
-                            TalkState.ARMED_END_OF_TRACK -> CueAmberDim
-                            TalkState.LIVE_MIC -> OnAirCrimsonDim
-                            TalkState.RESUMING -> SignalEmeraldDim
-                        },
-                        pulsing = isPulsing
-                    )
-                }
-
-                // Clean mode switch (Voice-Over vs End-of-Track)
-                if (talkState == TalkState.IDLE) {
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Surface(
-                        color = StudioRackElevated,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            com.example.model.TalkMode.entries.forEach { mode ->
-                                val selected = mode == talkMode
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .heightIn(min = 48.dp)
-                                        .clip(RoundedCornerShape(9.dp))
-                                        .background(if (selected) OnAirCrimsonDim else Color.Transparent)
-                                        .border(
-                                            1.dp,
-                                            if (selected) OnAirCrimson.copy(alpha = 0.6f) else Color.Transparent,
-                                            RoundedCornerShape(9.dp)
-                                        )
-                                        .clickable { onSelectTalkMode(mode) }
-                                        .testTag("talk_mode_${mode.name.lowercase()}"),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = mode.shortLabel,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = if (selected) OnAirCrimsonGlow else StudioInkMuted,
-                                        maxLines = 1
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(16.dp))
-
-                // Tactile big broadcast mic button
                 Box(contentAlignment = Alignment.Center) {
                     if (isPulsing) {
                         Box(
                             modifier = Modifier
-                                .size(116.dp)
+                                .size(62.dp)
                                 .scale(pulseScale)
                                 .clip(CircleShape)
                                 .background(accent.copy(alpha = 0.2f))
@@ -485,7 +395,7 @@ fun TalkControlHeroCard(
                     }
                     Surface(
                         modifier = Modifier
-                            .size(94.dp)
+                            .size(54.dp)
                             .clip(CircleShape)
                             .clickable(enabled = talkState != TalkState.RESUMING) {
                                 if (!hasMicPermission) onRequestMicPermission() else onMainTalkClick()
@@ -493,7 +403,7 @@ fun TalkControlHeroCard(
                             .testTag("main_talk_button"),
                         color = if (talkState == TalkState.LIVE_MIC) OnAirCrimson else dimBg,
                         shape = CircleShape,
-                        border = BorderStroke(2.dp, accent)
+                        border = BorderStroke(1.5.dp, accent)
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
@@ -505,64 +415,111 @@ fun TalkControlHeroCard(
                                 },
                                 contentDescription = buttonLabel,
                                 tint = if (talkState == TalkState.LIVE_MIC) StudioInk else accent,
-                                modifier = Modifier.size(40.dp)
+                                modifier = Modifier.size(26.dp)
                             )
                         }
                     }
                 }
 
-                Spacer(modifier = Modifier.height(14.dp))
-
-                Text(
-                    text = headline,
-                    style = MaterialTheme.typography.titleLarge,
-                    color = if (talkState == TalkState.ARMED_END_OF_TRACK) CueAmber else StudioInk,
-                    textAlign = TextAlign.Center
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = if (!hasMicPermission) {
-                        "L'accès au microphone est nécessaire pour diffuser votre voix en direct."
-                    } else {
-                        subtitle
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = StudioInkMuted,
-                    textAlign = TextAlign.Center
-                )
-
-                if (talkState == TalkState.LIVE_MIC) {
-                    Spacer(modifier = Modifier.height(14.dp))
-                    StudioVuMeter(
-                        level = micLevelNormalized,
-                        label = "Niveau micro",
-                        accentLabel = formatDb(micDb)
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = headline,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = if (talkState == TalkState.ARMED_END_OF_TRACK) CueAmber else StudioInk,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
+                    if (talkState == TalkState.IDLE) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            com.example.model.TalkMode.entries.forEach { mode ->
+                                val selected = mode == talkMode
+                                val label = if (mode == com.example.model.TalkMode.END_OF_TRACK) "Fin" else "Voice-Over"
+                                Surface(
+                                    shape = RoundedCornerShape(99.dp),
+                                    color = if (selected) OnAirCrimsonDim else StudioRackElevated,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (selected) OnAirCrimson.copy(alpha = 0.65f) else StudioHairline
+                                    ),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .clip(RoundedCornerShape(99.dp))
+                                        .clickable { onSelectTalkMode(mode) }
+                                        .testTag("talk_mode_${mode.name.lowercase()}")
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (selected) OnAirCrimsonGlow else StudioInkMuted,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
-                Spacer(modifier = Modifier.height(16.dp))
+                OnAirBadge(
+                    label = when (talkState) {
+                        TalkState.IDLE -> "Veille"
+                        TalkState.ARMED_END_OF_TRACK -> "Prêt"
+                        TalkState.LIVE_MIC -> "ON AIR"
+                        TalkState.RESUMING -> "Reprise"
+                    },
+                    activeColor = when (talkState) {
+                        TalkState.IDLE -> StudioInkMuted
+                        TalkState.ARMED_END_OF_TRACK -> CueAmber
+                        TalkState.LIVE_MIC -> OnAirCrimsonGlow
+                        TalkState.RESUMING -> SignalEmerald
+                    },
+                    backgroundColor = when (talkState) {
+                        TalkState.IDLE -> StudioRackElevated
+                        TalkState.ARMED_END_OF_TRACK -> CueAmberDim
+                        TalkState.LIVE_MIC -> OnAirCrimsonDim
+                        TalkState.RESUMING -> SignalEmeraldDim
+                    },
+                    pulsing = isPulsing
+                )
+            }
 
-                if (!hasMicPermission) {
-                    Button(
-                        onClick = onRequestMicPermission,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 50.dp)
-                            .testTag("grant_mic_button"),
-                        colors = ButtonDefaults.buttonColors(containerColor = OnAirCrimson),
-                        shape = RoundedCornerShape(14.dp)
-                    ) {
-                        Icon(Icons.Filled.Mic, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Autoriser le microphone")
-                    }
-                } else {
+            if (talkState == TalkState.LIVE_MIC) {
+                StudioVuMeter(
+                    level = micLevelNormalized,
+                    label = "Niveau micro",
+                    accentLabel = formatDb(micDb)
+                )
+            }
+
+            if (!hasMicPermission) {
+                Button(
+                    onClick = onRequestMicPermission,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("grant_mic_button"),
+                    colors = ButtonDefaults.buttonColors(containerColor = OnAirCrimson),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(Icons.Filled.Mic, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Autoriser le micro")
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Button(
                         onClick = onMainTalkClick,
                         enabled = talkState != TalkState.RESUMING,
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 50.dp)
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
                             .testTag("primary_talk_cta"),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = when (talkState) {
@@ -576,38 +533,38 @@ fun TalkControlHeroCard(
                                 else -> StudioInk
                             }
                         ),
-                        shape = RoundedCornerShape(14.dp)
+                        shape = RoundedCornerShape(12.dp)
                     ) {
                         Text(
                             text = buttonLabel,
                             style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
                         )
                     }
 
                     if (talkState == TalkState.IDLE || talkState == TalkState.ARMED_END_OF_TRACK) {
-                        Spacer(modifier = Modifier.height(8.dp))
                         OutlinedButton(
                             onClick = onInstantTalkClick,
                             modifier = Modifier
-                                .fillMaxWidth()
                                 .heightIn(min = 48.dp)
                                 .testTag("instant_talk_button"),
                             border = BorderStroke(1.dp, StudioHairline),
                             shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Outlined.Bolt,
                                 contentDescription = null,
                                 tint = BroadcastCyan,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(16.dp)
                             )
-                            Spacer(modifier = Modifier.width(6.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                text = "Couper la musique et parler solo",
+                                text = "Solo",
                                 style = MaterialTheme.typography.labelLarge,
-                                color = StudioInk
+                                color = StudioInk,
+                                maxLines = 1
                             )
                         }
                     }
@@ -622,7 +579,6 @@ private data class TalkCardVisuals(
     val accent: Color,
     val dimBg: Color,
     val headline: String,
-    val subtitle: String,
     val buttonLabel: String
 )
 

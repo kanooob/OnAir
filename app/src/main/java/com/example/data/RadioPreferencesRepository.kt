@@ -10,11 +10,14 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.AudioSourceType
 import com.example.model.AudioTrackItem
 import com.example.model.IcecastConfig
+import com.example.model.JingleAccent
+import com.example.model.JingleItem
 import com.example.model.LocalServerConfig
 import com.example.model.MixerState
 import com.example.model.MusicFolderItem
 import com.example.model.RadioSettings
 import com.example.model.TalkMode
+import com.example.model.defaultPresetJingles
 import com.example.model.defaultPresetStreams
 import com.example.radio.MetadataFormatter
 import kotlinx.coroutines.flow.Flow
@@ -32,18 +35,21 @@ data class PersistedRadioState(
     val localFolders: List<MusicFolderItem> = emptyList(),
     val localQueue: List<AudioTrackItem> = emptyList(),
     val savedStreams: List<AudioTrackItem> = defaultPresetStreams(),
-    val lastSource: AudioSourceType = AudioSourceType.DEVICE_MEDIA,
+    val jingles: List<JingleItem> = defaultPresetJingles(),
+    val lastSource: AudioSourceType = AudioSourceType.LOCAL_FILES,
     val talkMode: TalkMode = TalkMode.VOICE_OVER
 )
 
 class RadioPreferencesRepository(private val context: Context) {
+
+    private val secretStore = SecureSecretStore(context)
 
     private object Keys {
         val ICE_HOST = stringPreferencesKey("ice_host")
         val ICE_PORT = intPreferencesKey("ice_port")
         val ICE_MOUNT = stringPreferencesKey("ice_mount")
         val ICE_USER = stringPreferencesKey("ice_user")
-        val ICE_PASS = stringPreferencesKey("ice_pass")
+        val ICE_PASS_LEGACY = stringPreferencesKey("ice_pass")
         val ICE_BITRATE = intPreferencesKey("ice_bitrate")
         val ICE_NAME = stringPreferencesKey("ice_name")
         val ICE_GENRE = stringPreferencesKey("ice_genre")
@@ -53,6 +59,9 @@ class RadioPreferencesRepository(private val context: Context) {
 
         val LOCAL_PORT = intPreferencesKey("local_port")
         val LOCAL_NAME = stringPreferencesKey("local_name")
+        val LOCAL_LAN_ONLY = booleanPreferencesKey("local_lan_only")
+        val LOCAL_REQUIRE_AUTH = booleanPreferencesKey("local_require_auth")
+        val LOCAL_MAX_CLIENTS = intPreferencesKey("local_max_clients")
 
         val AUTO_ADVANCE = booleanPreferencesKey("auto_advance")
         val LEAD_TIME_SEC = intPreferencesKey("lead_time_sec")
@@ -64,12 +73,15 @@ class RadioPreferencesRepository(private val context: Context) {
         val AUTO_META = booleanPreferencesKey("auto_meta")
         val META_TEMPLATE = stringPreferencesKey("meta_template")
         val KEEP_SCREEN_ON = booleanPreferencesKey("keep_screen_on")
+        val BROADCAST_LOCAL_WIFI = booleanPreferencesKey("broadcast_local_wifi_target")
+        val BROADCAST_ICECAST = booleanPreferencesKey("broadcast_icecast_target")
+        val PHONE_OUTPUT_ENABLED = booleanPreferencesKey("phone_output_enabled")
 
         val MIXER_ENABLED_SOURCES = stringPreferencesKey("mixer_enabled_sources")
         val MIXER_MIC_VOL = floatPreferencesKey("mixer_mic_vol")
-        val MIXER_DEVICE_VOL = floatPreferencesKey("mixer_device_vol")
         val MIXER_LOCAL_VOL = floatPreferencesKey("mixer_local_vol")
         val MIXER_STREAM_VOL = floatPreferencesKey("mixer_stream_vol")
+        val MIXER_JINGLE_VOL = floatPreferencesKey("mixer_jingle_vol")
         val MIXER_MASTER_VOL = floatPreferencesKey("mixer_master_vol")
         val MIXER_WEBRADIO_OUT = booleanPreferencesKey("mixer_webradio_out")
         val MIXER_LOCAL_WIFI_OUT = booleanPreferencesKey("mixer_local_wifi_out")
@@ -77,17 +89,33 @@ class RadioPreferencesRepository(private val context: Context) {
         val LOCAL_FOLDERS_JSON = stringPreferencesKey("local_folders_json")
         val LOCAL_QUEUE_JSON = stringPreferencesKey("local_queue_json")
         val SAVED_STREAMS_JSON = stringPreferencesKey("saved_streams_json")
+        val JINGLES_JSON = stringPreferencesKey("jingles_json")
         val LAST_SOURCE = stringPreferencesKey("last_source")
         val TALK_MODE = stringPreferencesKey("talk_mode")
     }
 
+    suspend fun migrateLegacySecretsIfNeeded() {
+        context.radioDataStore.edit { prefs ->
+            val legacy = prefs[Keys.ICE_PASS_LEGACY]
+            if (!legacy.isNullOrEmpty()) {
+                if (secretStore.getIcecastPassword().isEmpty()) {
+                    secretStore.saveIcecastPassword(legacy)
+                }
+                prefs.remove(Keys.ICE_PASS_LEGACY)
+            }
+        }
+    }
+
     val stateFlow: Flow<PersistedRadioState> = context.radioDataStore.data.map { prefs ->
+        val rawHost = prefs[Keys.ICE_HOST].orEmpty()
+        val effectiveHost = if (rawHost == "stream.onair.radio") "" else rawHost
+        val encryptedPass = secretStore.getIcecastPassword()
         val icecast = IcecastConfig(
-            host = prefs[Keys.ICE_HOST] ?: "stream.onair.radio",
+            host = effectiveHost,
             port = prefs[Keys.ICE_PORT] ?: 8000,
             mountPoint = prefs[Keys.ICE_MOUNT] ?: "/live",
             username = prefs[Keys.ICE_USER] ?: "source",
-            password = prefs[Keys.ICE_PASS] ?: "",
+            password = encryptedPass.ifEmpty { prefs[Keys.ICE_PASS_LEGACY].orEmpty() },
             bitrateKbps = prefs[Keys.ICE_BITRATE] ?: 128,
             stationName = prefs[Keys.ICE_NAME] ?: "OnAir",
             stationGenre = prefs[Keys.ICE_GENRE] ?: "Hits / Electro / Live",
@@ -98,7 +126,11 @@ class RadioPreferencesRepository(private val context: Context) {
 
         val localServer = LocalServerConfig(
             port = prefs[Keys.LOCAL_PORT] ?: 8080,
-            stationName = prefs[Keys.LOCAL_NAME] ?: "OnAir Local"
+            stationName = prefs[Keys.LOCAL_NAME] ?: "OnAir Local",
+            localNetworkOnly = prefs[Keys.LOCAL_LAN_ONLY] ?: true,
+            requireAuth = prefs[Keys.LOCAL_REQUIRE_AUTH] ?: false,
+            authToken = secretStore.getLocalServerToken(),
+            maxClients = (prefs[Keys.LOCAL_MAX_CLIENTS] ?: 8).coerceIn(1, 32)
         )
 
         val settings = RadioSettings(
@@ -111,22 +143,26 @@ class RadioPreferencesRepository(private val context: Context) {
             micGain = prefs[Keys.MIC_GAIN] ?: 1.0f,
             autoUpdateStreamMetadata = prefs[Keys.AUTO_META] ?: true,
             metadataTemplate = prefs[Keys.META_TEMPLATE] ?: MetadataFormatter.DEFAULT_TEMPLATE,
-            keepScreenOnWhileLive = prefs[Keys.KEEP_SCREEN_ON] ?: true
+            keepScreenOnWhileLive = prefs[Keys.KEEP_SCREEN_ON] ?: true,
+            broadcastLocalWifiEnabled = prefs[Keys.BROADCAST_LOCAL_WIFI] ?: true,
+            broadcastIcecastEnabled = prefs[Keys.BROADCAST_ICECAST] ?: false,
+            phoneOutputEnabled = prefs[Keys.PHONE_OUTPUT_ENABLED] ?: true
         )
 
         val enabledSources = prefs[Keys.MIXER_ENABLED_SOURCES]
             ?.split(",")
             ?.mapNotNull { runCatching { AudioSourceType.valueOf(it.trim()) }.getOrNull() }
+            ?.take(1)
             ?.toSet()
-            ?.ifEmpty { setOf(AudioSourceType.DEVICE_MEDIA) }
-            ?: setOf(AudioSourceType.DEVICE_MEDIA)
+            ?.ifEmpty { setOf(AudioSourceType.LOCAL_FILES) }
+            ?: setOf(AudioSourceType.LOCAL_FILES)
 
         val mixer = MixerState(
             micVolume = prefs[Keys.MIXER_MIC_VOL] ?: 1.0f,
             enabledMusicSources = enabledSources,
-            deviceMusicVolume = prefs[Keys.MIXER_DEVICE_VOL] ?: 1.0f,
             localFilesVolume = prefs[Keys.MIXER_LOCAL_VOL] ?: 1.0f,
             streamVolume = prefs[Keys.MIXER_STREAM_VOL] ?: 1.0f,
+            jingleVolume = prefs[Keys.MIXER_JINGLE_VOL] ?: 1.0f,
             masterVolume = prefs[Keys.MIXER_MASTER_VOL] ?: 1.0f,
             webRadioOutputEnabled = prefs[Keys.MIXER_WEBRADIO_OUT] ?: false,
             localWifiOutputEnabled = prefs[Keys.MIXER_LOCAL_WIFI_OUT] ?: false
@@ -141,9 +177,12 @@ class RadioPreferencesRepository(private val context: Context) {
             ?.ifEmpty { defaultPresetStreams() }
             ?: defaultPresetStreams()
 
+        val jingles = prefs[Keys.JINGLES_JSON]?.let { decodeJingles(it) }
+            ?: defaultPresetJingles()
+
         val lastSource = prefs[Keys.LAST_SOURCE]?.let { name ->
             runCatching { AudioSourceType.valueOf(name) }.getOrNull()
-        } ?: AudioSourceType.DEVICE_MEDIA
+        } ?: AudioSourceType.LOCAL_FILES
 
         val talkMode = prefs[Keys.TALK_MODE]?.let { name ->
             runCatching { TalkMode.valueOf(name) }.getOrNull()
@@ -157,6 +196,7 @@ class RadioPreferencesRepository(private val context: Context) {
             localFolders = localFolders,
             localQueue = localQueue,
             savedStreams = savedStreams,
+            jingles = jingles,
             lastSource = lastSource,
             talkMode = talkMode
         )
@@ -166,9 +206,9 @@ class RadioPreferencesRepository(private val context: Context) {
         context.radioDataStore.edit { prefs ->
             prefs[Keys.MIXER_ENABLED_SOURCES] = mixer.enabledMusicSources.joinToString(",") { it.name }
             prefs[Keys.MIXER_MIC_VOL] = mixer.micVolume
-            prefs[Keys.MIXER_DEVICE_VOL] = mixer.deviceMusicVolume
             prefs[Keys.MIXER_LOCAL_VOL] = mixer.localFilesVolume
             prefs[Keys.MIXER_STREAM_VOL] = mixer.streamVolume
+            prefs[Keys.MIXER_JINGLE_VOL] = mixer.jingleVolume
             prefs[Keys.MIXER_MASTER_VOL] = mixer.masterVolume
             prefs[Keys.MIXER_WEBRADIO_OUT] = mixer.webRadioOutputEnabled
             prefs[Keys.MIXER_LOCAL_WIFI_OUT] = mixer.localWifiOutputEnabled
@@ -176,12 +216,13 @@ class RadioPreferencesRepository(private val context: Context) {
     }
 
     suspend fun saveIcecastConfig(config: IcecastConfig) {
+        secretStore.saveIcecastPassword(config.password)
         context.radioDataStore.edit { prefs ->
             prefs[Keys.ICE_HOST] = config.host
             prefs[Keys.ICE_PORT] = config.port
             prefs[Keys.ICE_MOUNT] = config.mountPoint
             prefs[Keys.ICE_USER] = config.username
-            prefs[Keys.ICE_PASS] = config.password
+            prefs.remove(Keys.ICE_PASS_LEGACY)
             prefs[Keys.ICE_BITRATE] = config.bitrateKbps
             prefs[Keys.ICE_NAME] = config.stationName
             prefs[Keys.ICE_GENRE] = config.stationGenre
@@ -192,9 +233,13 @@ class RadioPreferencesRepository(private val context: Context) {
     }
 
     suspend fun saveLocalServerConfig(config: LocalServerConfig) {
+        secretStore.saveLocalServerToken(config.authToken)
         context.radioDataStore.edit { prefs ->
             prefs[Keys.LOCAL_PORT] = config.port
             prefs[Keys.LOCAL_NAME] = config.stationName
+            prefs[Keys.LOCAL_LAN_ONLY] = config.localNetworkOnly
+            prefs[Keys.LOCAL_REQUIRE_AUTH] = config.requireAuth
+            prefs[Keys.LOCAL_MAX_CLIENTS] = config.maxClients.coerceIn(1, 32)
         }
     }
 
@@ -210,6 +255,9 @@ class RadioPreferencesRepository(private val context: Context) {
             prefs[Keys.AUTO_META] = settings.autoUpdateStreamMetadata
             prefs[Keys.META_TEMPLATE] = settings.metadataTemplate
             prefs[Keys.KEEP_SCREEN_ON] = settings.keepScreenOnWhileLive
+            prefs[Keys.BROADCAST_LOCAL_WIFI] = settings.broadcastLocalWifiEnabled
+            prefs[Keys.BROADCAST_ICECAST] = settings.broadcastIcecastEnabled
+            prefs[Keys.PHONE_OUTPUT_ENABLED] = settings.phoneOutputEnabled
         }
     }
 
@@ -231,6 +279,12 @@ class RadioPreferencesRepository(private val context: Context) {
         }
     }
 
+    suspend fun saveJingles(jingles: List<JingleItem>) {
+        context.radioDataStore.edit { prefs ->
+            prefs[Keys.JINGLES_JSON] = encodeJingles(jingles)
+        }
+    }
+
     suspend fun saveLastSource(sourceType: AudioSourceType) {
         context.radioDataStore.edit { prefs ->
             prefs[Keys.LAST_SOURCE] = sourceType.name
@@ -242,6 +296,49 @@ class RadioPreferencesRepository(private val context: Context) {
             prefs[Keys.TALK_MODE] = mode.name
         }
     }
+
+    private fun encodeJingles(jingles: List<JingleItem>): String {
+        val arr = JSONArray()
+        jingles.forEach { j ->
+            arr.put(
+                JSONObject()
+                    .put("id", j.id)
+                    .put("name", j.name)
+                    .put("uriString", j.uriString)
+                    .put("builtinEffect", j.builtinEffect)
+                    .put("durationMs", j.durationMs)
+                    .put("accent", j.accent.name)
+                    .put("volume", j.volume.toDouble())
+            )
+        }
+        return arr.toString()
+    }
+
+    private fun decodeJingles(json: String): List<JingleItem> = runCatching {
+        val arr = JSONArray(json)
+        buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val uri = o.optString("uriString", "")
+                val builtin = o.optString("builtinEffect", "")
+                if (uri.isBlank() && builtin.isBlank()) continue
+                val accent = runCatching {
+                    JingleAccent.valueOf(o.optString("accent", JingleAccent.AMBER.name))
+                }.getOrDefault(JingleAccent.AMBER)
+                add(
+                    JingleItem(
+                        id = o.optString("id", "jingle_$i"),
+                        name = o.optString("name", "Jingle"),
+                        uriString = uri,
+                        builtinEffect = builtin,
+                        durationMs = o.optLong("durationMs", 0L),
+                        accent = accent,
+                        volume = o.optDouble("volume", 1.0).toFloat().coerceIn(0.1f, 1.5f)
+                    )
+                )
+            }
+        }
+    }.getOrDefault(defaultPresetJingles())
 
     private fun encodeFolders(folders: List<MusicFolderItem>): String {
         val arr = JSONArray()

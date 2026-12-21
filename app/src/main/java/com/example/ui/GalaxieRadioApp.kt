@@ -43,8 +43,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -52,7 +56,9 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.model.SettingsSection
 import com.example.model.StudioTab
+import com.example.model.TalkState
 import com.example.ui.components.StatusToastBanner
 import com.example.ui.screens.MixerScreen
 import com.example.ui.screens.SettingsScreen
@@ -69,7 +75,16 @@ fun GalaxieRadioApp(
     viewModel: RadioViewModel = viewModel()
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    var settingsSection by remember { mutableStateOf(SettingsSection.HOME) }
     val lifecycleOwner = LocalLifecycleOwner.current
+    val view = LocalView.current
+    val keepScreenOn = state.settings.keepScreenOnWhileLive &&
+        (state.isMasterOnAir || state.talkState == TalkState.LIVE_MIC)
+
+    DisposableEffect(view, keepScreenOn) {
+        view.keepScreenOn = keepScreenOn
+        onDispose { view.keepScreenOn = false }
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -109,6 +124,14 @@ fun GalaxieRadioApp(
         }
     }
 
+    val jinglePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.addJingleUris(uris)
+        }
+    }
+
     val requestMicWithNotif = {
         val perms = buildList {
             add(Manifest.permission.RECORD_AUDIO)
@@ -127,7 +150,9 @@ fun GalaxieRadioApp(
         }
     }
 
-    if (state.selectedTab != StudioTab.STUDIO) {
+    if (state.selectedTab == StudioTab.REGLAGES && settingsSection != SettingsSection.HOME) {
+        BackHandler { settingsSection = SettingsSection.HOME }
+    } else if (state.selectedTab != StudioTab.STUDIO) {
         BackHandler { viewModel.selectTab(StudioTab.STUDIO) }
     }
 
@@ -222,11 +247,8 @@ fun GalaxieRadioApp(
                         when (state.selectedTab) {
                             StudioTab.STUDIO -> StudioScreen(
                                 state = state,
-                                onSelectMicInput = viewModel::selectMicInput,
-                                onToggleMusicSource = viewModel::toggleMusicSourceInMixer,
-                                onToggleOutputDevice = viewModel::toggleOutputDeviceInMixer,
-                                onToggleWebRadioOutput = viewModel::toggleWebRadioOutputInMixer,
-                                onToggleLocalWifiOutput = viewModel::toggleLocalWifiOutputInMixer,
+                                onToggleMasterBroadcast = viewModel::toggleMasterBroadcast,
+                                onSelectSource = viewModel::selectSource,
                                 onTogglePlayPause = viewModel::togglePlayPause,
                                 onSkipNext = viewModel::skipNext,
                                 onSkipPrevious = viewModel::skipPrevious,
@@ -234,8 +256,10 @@ fun GalaxieRadioApp(
                                 onSelectTalkMode = viewModel::setTalkMode,
                                 onMainTalkClick = viewModel::onMainTalkButtonPressed,
                                 onInstantTalkClick = viewModel::triggerInstantTalk,
+                                onTriggerJingle = viewModel::triggerJingle,
+                                onStopAllJingles = viewModel::stopAllJingles,
+                                onPickJingles = { jinglePickerLauncher.launch(arrayOf("audio/*")) },
                                 onRequestMicPermission = requestMicWithNotif,
-                                onOpenNotificationSettings = viewModel::openNotificationListenerSettings,
                                 onNavigateToTab = viewModel::selectTab,
                                 modifier = contentModifier
                             )
@@ -248,17 +272,15 @@ fun GalaxieRadioApp(
                                 onToggleMusicSource = viewModel::toggleMusicSourceInMixer,
                                 onMusicSourceVolumeChange = viewModel::setMusicSourceVolume,
                                 onToggleMusicMute = viewModel::toggleMusicMute,
-                                onToggleOutputDevice = viewModel::toggleOutputDeviceInMixer,
-                                onToggleWebRadioOutput = viewModel::toggleWebRadioOutputInMixer,
-                                onToggleLocalWifiOutput = viewModel::toggleLocalWifiOutputInMixer,
+                                onJingleVolumeChange = viewModel::setJingleVolume,
+                                onToggleJingleMute = viewModel::toggleJingleMute,
                                 onMasterVolumeChange = viewModel::setMasterVolume,
                                 onToggleMasterMute = viewModel::toggleMasterMute,
                                 onRefreshDevices = viewModel::refreshPermissions,
-                                onOpenBluetoothSettings = viewModel::openBluetoothSettings,
-                                onOpenSoundSettings = viewModel::openSoundSettings,
-                                onOpenServerSettings = { viewModel.selectTab(StudioTab.REGLAGES) },
-                                onOpenLocalStreamBrowser = viewModel::openLocalStreamInBrowser,
-                                onNotify = viewModel::notify,
+                                onOpenBroadcastSettings = {
+                                    settingsSection = SettingsSection.BROADCAST
+                                    viewModel.selectTab(StudioTab.REGLAGES)
+                                },
                                 modifier = contentModifier
                             )
 
@@ -266,19 +288,27 @@ fun GalaxieRadioApp(
                                 state = state,
                                 onPickLocalFiles = { audioPickerLauncher.launch(arrayOf("audio/*")) },
                                 onPickMusicFolder = { folderPickerLauncher.launch(null) },
+                                onPickJingles = { jinglePickerLauncher.launch(arrayOf("audio/*")) },
+                                onTriggerJingle = viewModel::triggerJingle,
+                                onStopAllJingles = viewModel::stopAllJingles,
+                                onRenameJingle = viewModel::renameJingle,
+                                onRemoveJingle = viewModel::removeJingle,
                                 onRescanFolder = viewModel::rescanFolder,
                                 onRemoveFolder = viewModel::removeFolder,
                                 onPlayLocalAt = viewModel::playLocalTrackAt,
                                 onRemoveLocalTrack = viewModel::removeLocalTrack,
                                 onPlayStream = viewModel::playExternalStream,
                                 onAddStream = viewModel::addExternalStream,
+                                onUpdateStream = viewModel::updateExternalStream,
                                 onRemoveStream = viewModel::removeExternalStream,
-                                onOpenNotificationSettings = viewModel::openNotificationListenerSettings,
                                 modifier = contentModifier
                             )
 
                             StudioTab.REGLAGES -> SettingsScreen(
                                 state = state,
+                                currentSection = settingsSection,
+                                onSelectSection = { settingsSection = it },
+                                onUpdateRadioIdentity = viewModel::updateRadioIdentity,
                                 onUpdateSettings = viewModel::updateSettings,
                                 onSendMetadataNow = viewModel::sendMetadataNow,
                                 onUpdateIcecastConfig = viewModel::updateIcecastConfig,
@@ -286,9 +316,14 @@ fun GalaxieRadioApp(
                                 onUpdateLocalServerConfig = viewModel::updateLocalServerConfig,
                                 onToggleLocalServer = viewModel::toggleLocalServerBroadcast,
                                 onOpenLocalStreamBrowser = viewModel::openLocalStreamInBrowser,
+                                onSelectMicInput = viewModel::selectMicInput,
+                                onSetPhoneOutputEnabled = viewModel::setPhoneOutputEnabled,
+                                onToggleOutputDevice = viewModel::toggleOutputDeviceInMixer,
+                                onRefreshDevices = viewModel::refreshPermissions,
+                                onOpenBluetoothSettings = viewModel::openBluetoothSettings,
+                                onOpenSoundSettings = viewModel::openSoundSettings,
                                 onRequestMicPermission = requestMicWithNotif,
                                 onRequestBluetoothPermission = requestBluetooth,
-                                onOpenNotificationSettings = viewModel::openNotificationListenerSettings,
                                 onNotify = viewModel::notify,
                                 modifier = contentModifier
                             )

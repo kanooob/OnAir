@@ -10,9 +10,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Lightweight real-time PCM decoder (MediaExtractor + MediaCodec) that feeds raw 16-bit mono
@@ -24,6 +24,7 @@ class LocalPcmDecoder(
     private val onPcmFrame: (ShortArray, Int) -> Unit
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val runGeneration = AtomicLong(0L)
     private var job: Job? = null
 
     @Volatile
@@ -31,6 +32,9 @@ class LocalPcmDecoder(
 
     @Volatile
     private var volume: Float = 1.0f
+
+    @Volatile
+    private var pendingSeekMs: Long = -1L
 
     fun setPaused(isPaused: Boolean) {
         paused = isPaused
@@ -40,24 +44,35 @@ class LocalPcmDecoder(
         volume = vol.coerceIn(0f, 1.5f)
     }
 
+    /** Schedules a thread-safe seek on the decode loop so local playback and broadcast stay synced. */
+    fun seekTo(positionMs: Long) {
+        pendingSeekMs = positionMs.coerceAtLeast(0L)
+    }
+
     fun start(uriString: String) {
         stop()
+        val myGen = runGeneration.incrementAndGet()
         paused = false
+        pendingSeekMs = -1L
         job = scope.launch {
             runCatching {
-                decodeLoop(Uri.parse(uriString))
+                decodeLoop(Uri.parse(uriString), myGen)
             }.onFailure { err ->
-                Log.w("LocalPcmDecoder", "Decode stopped: ${err.message}")
+                if (myGen == runGeneration.get()) {
+                    Log.w("LocalPcmDecoder", "Decode stopped: ${err.message}")
+                }
             }
         }
     }
 
     fun stop() {
+        runGeneration.incrementAndGet()
         job?.cancel()
         job = null
+        pendingSeekMs = -1L
     }
 
-    private fun decodeLoop(uri: Uri) {
+    private fun decodeLoop(uri: Uri, myGen: Long) {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         try {
@@ -94,14 +109,34 @@ class LocalPcmDecoder(
             val targetRate = 44100
             var fracIndex = 0.0
 
-            // Throttle decoder to roughly real-time so we don't flood the stream buffer
-            val startWallMs = System.currentTimeMillis()
+            // Throttle decoder to roughly real-time; reset clock on resume/seek to prevent burst-emit
+            var startWallMs = System.currentTimeMillis()
             var emittedSamples = 0L
+            var wasPaused = false
 
-            while (coroutineContextIsActive() && !outputDone) {
+            while (myGen == runGeneration.get() && !outputDone) {
+                val seekTarget = pendingSeekMs
+                if (seekTarget >= 0L) {
+                    pendingSeekMs = -1L
+                    runCatching {
+                        extractor.seekTo(seekTarget * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                        codec.flush()
+                    }
+                    inputDone = false
+                    outputDone = false
+                    fracIndex = 0.0
+                    startWallMs = System.currentTimeMillis()
+                    emittedSamples = 0L
+                }
+
                 if (paused) {
+                    wasPaused = true
                     Thread.sleep(35L)
                     continue
+                } else if (wasPaused) {
+                    wasPaused = false
+                    startWallMs = System.currentTimeMillis()
+                    emittedSamples = 0L
                 }
 
                 if (!inputDone) {
@@ -135,7 +170,7 @@ class LocalPcmDecoder(
                     }
                 } else if (outIdx >= 0) {
                     val outBuf = codec.getOutputBuffer(outIdx)
-                    if (outBuf != null && bufferInfo.size > 0) {
+                    if (outBuf != null && bufferInfo.size > 0 && myGen == runGeneration.get() && !paused) {
                         outBuf.order(ByteOrder.LITTLE_ENDIAN)
                         outBuf.position(bufferInfo.offset)
                         outBuf.limit(bufferInfo.offset + bufferInfo.size)
@@ -191,6 +226,4 @@ class LocalPcmDecoder(
             runCatching { extractor.release() }
         }
     }
-
-    private fun coroutineContextIsActive(): Boolean = job?.isActive == true
 }

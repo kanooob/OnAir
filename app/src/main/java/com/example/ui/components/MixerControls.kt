@@ -24,7 +24,6 @@ import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Podcasts
 import androidx.compose.material.icons.filled.Speaker
 import androidx.compose.material.icons.filled.Usb
@@ -158,7 +157,7 @@ fun MicInputDropdownField(
 }
 
 /**
- * Multi-select dropdown for music sources (Phone music, Local files, External stream).
+ * Single-choice dropdown for the active music source (only one source plays at a time).
  */
 @Composable
 fun MusicSourcesDropdownField(
@@ -169,19 +168,18 @@ fun MusicSourcesDropdownField(
     modifier: Modifier = Modifier
 ) {
     var expanded by remember { mutableStateOf(false) }
-    val summary = when (enabledSources.size) {
-        0 -> "Aucune source"
-        1 -> enabledSources.first().label
-        else -> "${enabledSources.size} sources actives"
-    }
-    val hint = enabledSources.joinToString(" · ") { it.shortLabel }
+    val summary = activeSource.label
+    val hint = "Audio décodé et diffusé en direct"
 
     Box(modifier = modifier.fillMaxWidth()) {
         DropdownSelectorSurface(
             label = label,
             value = summary,
-            hint = hint.ifBlank { activeSource.shortLabel },
-            icon = Icons.Filled.LibraryMusic,
+            hint = hint,
+            icon = when (activeSource) {
+                AudioSourceType.LOCAL_FILES -> Icons.Filled.LibraryMusic
+                AudioSourceType.EXTERNAL_STREAM -> Icons.Filled.Podcasts
+            },
             accent = BroadcastCyan,
             expanded = expanded,
             onClick = { expanded = true },
@@ -196,13 +194,13 @@ fun MusicSourcesDropdownField(
                 .width(320.dp)
         ) {
             Text(
-                text = "Cochez une ou plusieurs sources",
+                text = "1 seule source audio active à la fois",
                 style = MaterialTheme.typography.bodySmall,
                 color = StudioInkSubtle,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
             )
             AudioSourceType.entries.forEach { source ->
-                val checked = enabledSources.contains(source)
+                val selected = source == activeSource
                 DropdownMenuItem(
                     text = {
                         Row(
@@ -210,32 +208,34 @@ fun MusicSourcesDropdownField(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Checkbox(
-                                checked = checked,
-                                onCheckedChange = null,
-                                colors = CheckboxDefaults.colors(
-                                    checkedColor = BroadcastCyan,
-                                    checkmarkColor = StudioObsidian,
-                                    uncheckedColor = StudioInkSubtle
-                                )
-                            )
                             Icon(
                                 imageVector = when (source) {
-                                    AudioSourceType.DEVICE_MEDIA -> Icons.Filled.PhoneAndroid
                                     AudioSourceType.LOCAL_FILES -> Icons.Filled.LibraryMusic
                                     AudioSourceType.EXTERNAL_STREAM -> Icons.Filled.Podcasts
                                 },
                                 contentDescription = null,
-                                tint = if (checked) BroadcastCyan else StudioInkMuted,
+                                tint = if (selected) BroadcastCyan else StudioInkMuted,
                                 modifier = Modifier.size(18.dp)
                             )
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(source.label, color = StudioInk, style = MaterialTheme.typography.bodyMedium)
-                                Text(source.description, color = StudioInkSubtle, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    source.description,
+                                    color = StudioInkSubtle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (selected) {
+                                Icon(Icons.Filled.Check, contentDescription = "Active", tint = BroadcastCyan, modifier = Modifier.size(18.dp))
                             }
                         }
                     },
-                    onClick = { onToggleSource(source) }
+                    onClick = {
+                        onToggleSource(source)
+                        expanded = false
+                    }
                 )
             }
         }
@@ -243,7 +243,8 @@ fun MusicSourcesDropdownField(
 }
 
 /**
- * Multi-select dropdown for outputs (Bluetooth/wired/USB/speaker + Online Webradio + Local Wi-Fi).
+ * Dropdown for the single physical monitoring output device plus optional network broadcast outputs
+ * (Icecast and/or local Wi-Fi HTTP server).
  */
 @Composable
 fun BroadcastOutputsDropdownField(
@@ -256,24 +257,31 @@ fun BroadcastOutputsDropdownField(
     modifier: Modifier = Modifier
 ) {
     var expanded by remember { mutableStateOf(false) }
+    val selectedDevice = outputDevices.firstOrNull { mixer.enabledOutputDeviceIds.contains(it.id) }
     val selectedNames = buildList {
-        outputDevices.filter { mixer.enabledOutputDeviceIds.contains(it.id) }.forEach { add(it.categoryLabel) }
+        selectedDevice?.let { add(it.categoryLabel) }
         if (mixer.webRadioOutputEnabled) add("Webradio")
         if (mixer.localWifiOutputEnabled) add("Wi-Fi local")
     }
 
     val summary = when (selectedNames.size) {
         0 -> "Choisir une sortie"
-        1 -> outputDevices.firstOrNull { mixer.enabledOutputDeviceIds.contains(it.id) }?.name ?: selectedNames.first()
-        else -> "${selectedNames.size} sorties actives"
+        1 -> selectedDevice?.name ?: selectedNames.first()
+        else -> selectedNames.joinToString(" + ")
     }
-    val hint = selectedNames.distinct().joinToString(" · ")
+    val hint = when {
+        selectedDevice != null && (mixer.webRadioOutputEnabled || mixer.localWifiOutputEnabled) ->
+            "Écoute locale : ${selectedDevice.name} · Diffusion réseau active"
+        selectedDevice != null -> "Écoute locale uniquement (1 appareil à la fois)"
+        selectedNames.isNotEmpty() -> "Diffusion réseau active (écoute locale coupée)"
+        else -> "Enceinte, Bluetooth, Webradio…"
+    }
 
     Box(modifier = modifier.fillMaxWidth()) {
         DropdownSelectorSurface(
             label = label,
             value = summary,
-            hint = hint.ifBlank { "Enceinte, Bluetooth, Webradio…" },
+            hint = hint,
             icon = Icons.Filled.CellTower,
             accent = SignalEmerald,
             expanded = expanded,
@@ -289,13 +297,13 @@ fun BroadcastOutputsDropdownField(
                 .width(320.dp)
         ) {
             Text(
-                text = "Appareils audio",
+                text = "Écoute locale (1 seul appareil à la fois)",
                 style = MaterialTheme.typography.bodySmall,
                 color = StudioInkSubtle,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
             )
             outputDevices.forEach { dev ->
-                val checked = mixer.enabledOutputDeviceIds.contains(dev.id)
+                val selected = selectedDevice?.id == dev.id
                 DropdownMenuItem(
                     text = {
                         Row(
@@ -303,15 +311,6 @@ fun BroadcastOutputsDropdownField(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Checkbox(
-                                checked = checked,
-                                onCheckedChange = null,
-                                colors = CheckboxDefaults.colors(
-                                    checkedColor = SignalEmerald,
-                                    checkmarkColor = StudioObsidian,
-                                    uncheckedColor = StudioInkSubtle
-                                )
-                            )
                             Icon(
                                 imageVector = when {
                                     dev.isBluetooth -> Icons.Filled.BluetoothAudio
@@ -320,12 +319,15 @@ fun BroadcastOutputsDropdownField(
                                     else -> Icons.Filled.Speaker
                                 },
                                 contentDescription = null,
-                                tint = if (checked) SignalEmerald else StudioInkMuted,
+                                tint = if (selected) SignalEmerald else StudioInkMuted,
                                 modifier = Modifier.size(18.dp)
                             )
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(dev.name, color = StudioInk, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(dev.categoryLabel, color = StudioInkSubtle, style = MaterialTheme.typography.bodySmall)
+                            }
+                            if (selected) {
+                                Icon(Icons.Filled.Check, contentDescription = "Sélectionnée", tint = SignalEmerald, modifier = Modifier.size(18.dp))
                             }
                         }
                     },

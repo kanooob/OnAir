@@ -23,6 +23,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 
 data class ExternalRelayState(
@@ -61,11 +62,19 @@ class ExternalStreamPcmRelay(
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val generation = AtomicLong(0L)
     private var readerJob: Job? = null
     private var decodeJob: Job? = null
 
     private val _state = MutableStateFlow(ExternalRelayState())
     val state: StateFlow<ExternalRelayState> = _state.asStateFlow()
+
+    @Volatile
+    private var currentUrl: String? = null
+    @Volatile
+    private var currentFallbackTitle: String = ""
+    @Volatile
+    private var currentFallbackArtist: String = ""
 
     @Volatile
     private var paused: Boolean = false
@@ -92,8 +101,19 @@ class ExternalStreamPcmRelay(
     private var monitorTrack: AudioTrack? = null
 
     fun setPaused(isPaused: Boolean) {
-        paused = isPaused
-        _state.value = _state.value.copy(isPlaying = _state.value.isActive && !isPaused)
+        if (isPaused == paused) return
+        if (isPaused) {
+            paused = true
+            _state.value = _state.value.copy(isPlaying = false, isBuffering = false)
+        } else {
+            // Rebuffer cleanly from the live edge rather than decoding overwritten ring-buffer bytes
+            val url = currentUrl
+            if (url != null && _state.value.isActive) {
+                start(url, currentFallbackTitle, currentFallbackArtist)
+            } else {
+                paused = false
+            }
+        }
     }
 
     fun setVolume(vol: Float) {
@@ -115,6 +135,10 @@ class ExternalStreamPcmRelay(
 
     fun start(url: String, fallbackTitle: String, fallbackArtist: String) {
         stop()
+        val myGen = generation.incrementAndGet()
+        currentUrl = url
+        currentFallbackTitle = fallbackTitle
+        currentFallbackArtist = fallbackArtist
         paused = false
         duckMultiplier = 1.0f
         _state.value = ExternalRelayState(
@@ -130,9 +154,9 @@ class ExternalStreamPcmRelay(
 
         readerJob = scope.launch {
             runCatching {
-                streamReaderLoop(url, dataSource, fallbackTitle, fallbackArtist)
+                streamReaderLoop(url, dataSource, fallbackTitle, fallbackArtist, myGen)
             }.onFailure { err ->
-                if (!dataSource.isClosed()) {
+                if (myGen == generation.get() && !dataSource.isClosed()) {
                     Log.w(TAG, "Reader error: ${err.message}")
                     val msg = "Flux externe interrompu : ${err.localizedMessage ?: "erreur réseau"}"
                     _state.value = _state.value.copy(isActive = false, isBuffering = false, isPlaying = false, error = msg)
@@ -147,16 +171,16 @@ class ExternalStreamPcmRelay(
             runCatching {
                 val ready = dataSource.awaitBytes(PREBUFFER_BYTES)
                 if (!ready) {
-                    if (!dataSource.isClosed()) {
+                    if (myGen == generation.get() && !dataSource.isClosed()) {
                         val msg = "Impossible de recevoir le flux audio"
                         _state.value = _state.value.copy(isActive = false, isBuffering = false, isPlaying = false, error = msg)
                         onError(msg)
                     }
                     return@launch
                 }
-                decodeLoop(dataSource)
+                decodeLoop(dataSource, myGen)
             }.onFailure { err ->
-                if (!dataSource.isClosed()) {
+                if (myGen == generation.get() && !dataSource.isClosed()) {
                     Log.w(TAG, "Decode error: ${err.message}")
                     val msg = "Décodage du flux impossible : ${err.localizedMessage ?: "format non supporté"}"
                     _state.value = _state.value.copy(isActive = false, isBuffering = false, isPlaying = false, error = msg)
@@ -167,6 +191,8 @@ class ExternalStreamPcmRelay(
     }
 
     fun stop() {
+        generation.incrementAndGet()
+        currentUrl = null
         activeDataSource?.close()
         activeDataSource = null
         runCatching { activeConnection?.disconnect() }
@@ -180,14 +206,15 @@ class ExternalStreamPcmRelay(
     }
 
     private fun openStreamWithRedirects(initialUrl: String): HttpURLConnection {
-        var currentUrl = initialUrl.trim()
+        var current = initialUrl.trim()
         var redirects = 0
         while (redirects < MAX_REDIRECTS) {
-            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+            val parsedCurrent = URL(current)
+            val conn = (parsedCurrent.openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
                 connectTimeout = 10_000
                 readTimeout = 15_000
-                setRequestProperty("User-Agent", "OnAir/1.3.0")
+                setRequestProperty("User-Agent", "OnAir/1.4.0")
                 setRequestProperty("Icy-MetaData", "1")
                 setRequestProperty("Accept", "*/*")
             }
@@ -197,7 +224,14 @@ class ExternalStreamPcmRelay(
                 val location = conn.getHeaderField("Location")
                 conn.disconnect()
                 if (location.isNullOrBlank()) throw IllegalStateException("Redirection HTTP sans destination")
-                currentUrl = URL(URL(currentUrl), location).toString()
+                val resolved = URL(parsedCurrent, location)
+                // Refuse HTTPS -> HTTP downgrade redirects
+                if (parsedCurrent.protocol.equals("https", ignoreCase = true) &&
+                    resolved.protocol.equals("http", ignoreCase = true)
+                ) {
+                    throw SecurityException("Redirection HTTPS vers HTTP refusée par sécurité")
+                }
+                current = resolved.toString()
                 redirects++
                 continue
             }
@@ -214,14 +248,19 @@ class ExternalStreamPcmRelay(
         url: String,
         dataSource: SlidingStreamDataSource,
         fallbackTitle: String,
-        fallbackArtist: String
+        fallbackArtist: String,
+        myGen: Long
     ) {
         val conn = openStreamWithRedirects(url)
+        if (myGen != generation.get()) {
+            runCatching { conn.disconnect() }
+            return
+        }
         activeConnection = conn
         try {
             val icyMetaInt = conn.getHeaderField("icy-metaint")?.toIntOrNull() ?: 0
             val icyName = conn.getHeaderField("icy-name")?.trim().orEmpty()
-            if (icyName.isNotBlank()) {
+            if (icyName.isNotBlank() && myGen == generation.get()) {
                 _state.value = _state.value.copy(stationHeader = icyName)
             }
 
@@ -259,7 +298,8 @@ class ExternalStreamPcmRelay(
                             parseAndEmitIcyMetadata(
                                 rawBytes = metaBuf.toByteArray(),
                                 fallbackTitle = icyName.ifBlank { fallbackTitle },
-                                fallbackArtist = fallbackArtist
+                                fallbackArtist = fallbackArtist,
+                                myGen = myGen
                             )
                         }
                         bytesUntilMeta = icyMetaInt
@@ -275,8 +315,10 @@ class ExternalStreamPcmRelay(
     private fun parseAndEmitIcyMetadata(
         rawBytes: ByteArray,
         fallbackTitle: String,
-        fallbackArtist: String
+        fallbackArtist: String,
+        myGen: Long
     ) {
+        if (myGen != generation.get()) return
         val cleanedLen = rawBytes.indexOfFirst { it == 0.toByte() }.let { if (it < 0) rawBytes.size else it }
         if (cleanedLen <= 0) return
         val utf8 = String(rawBytes, 0, cleanedLen, Charsets.UTF_8)
@@ -295,11 +337,13 @@ class ExternalStreamPcmRelay(
             fallbackArtist to streamTitle
         }
 
-        _state.value = _state.value.copy(title = title, artist = artist)
-        onMetadataUpdate(title, artist)
+        if (myGen == generation.get()) {
+            _state.value = _state.value.copy(title = title, artist = artist)
+            onMetadataUpdate(title, artist)
+        }
     }
 
-    private fun decodeLoop(dataSource: SlidingStreamDataSource) {
+    private fun decodeLoop(dataSource: SlidingStreamDataSource, myGen: Long) {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         try {
@@ -332,7 +376,9 @@ class ExternalStreamPcmRelay(
             codec.configure(format, null, null, 0)
             codec.start()
 
-            _state.value = _state.value.copy(isBuffering = false, isPlaying = !paused)
+            if (myGen == generation.get()) {
+                _state.value = _state.value.copy(isBuffering = false, isPlaying = !paused)
+            }
 
             val bufferInfo = MediaCodec.BufferInfo()
             var inputDone = false
@@ -340,7 +386,7 @@ class ExternalStreamPcmRelay(
             var fracIndex = 0.0
             var pcmOutBytes = ByteArray(0)
 
-            while (!dataSource.isClosed() && !outputDone) {
+            while (myGen == generation.get() && !dataSource.isClosed() && !outputDone) {
                 if (paused) {
                     Thread.sleep(40L)
                     continue

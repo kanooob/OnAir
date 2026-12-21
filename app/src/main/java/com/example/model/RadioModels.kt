@@ -6,27 +6,80 @@ import androidx.compose.runtime.Immutable
 enum class StudioTab(val label: String) {
     STUDIO("Studio"),
     MIXEUR("Mixeur"),
-    MUSIQUE("Musique"),
+    MUSIQUE("Sons"),
     REGLAGES("Réglages")
 }
 
+enum class SettingsSection(val title: String) {
+    HOME("Réglages"),
+    IDENTITY("Identité de la radio"),
+    BROADCAST("Diffusion de la radio"),
+    MICROPHONE("Micro")
+}
+
 enum class AudioSourceType(val label: String, val shortLabel: String, val description: String) {
-    DEVICE_MEDIA(
-        label = "Musique du téléphone",
-        shortLabel = "Téléphone",
-        description = "Spotify, Deezer, YouTube Music, VLC…"
-    ),
     LOCAL_FILES(
         label = "Mes fichiers audio",
         shortLabel = "Fichiers",
-        description = "Dossiers & sous-dossiers MP3, WAV, FLAC…"
+        description = "Dossiers & sous-dossiers MP3, WAV, FLAC, M4A…"
     ),
     EXTERNAL_STREAM(
         label = "Webradio / Flux externe",
         shortLabel = "Flux",
-        description = "Relais d'une autre radio en direct"
+        description = "Relais audio d'une autre radio en direct (audio + ICY)"
     )
 }
+
+enum class JingleAccent(val label: String) {
+    OLIVE("Olive"),
+    CRIMSON("Rouge"),
+    AMBER("Ambre"),
+    EMERALD("Vert")
+}
+
+@Immutable
+data class JingleItem(
+    val id: String,
+    val name: String,
+    val uriString: String = "",
+    val builtinEffect: String = "",
+    val durationMs: Long = 0L,
+    val accent: JingleAccent = JingleAccent.AMBER,
+    val volume: Float = 1.0f
+) {
+    val isBuiltin: Boolean get() = builtinEffect.isNotBlank()
+}
+
+fun defaultPresetJingles(): List<JingleItem> = listOf(
+    JingleItem(
+        id = "jingle_builtin_top",
+        name = "Top horaire",
+        builtinEffect = "TOP_HOUR",
+        durationMs = 2400L,
+        accent = JingleAccent.CRIMSON
+    ),
+    JingleItem(
+        id = "jingle_builtin_intro",
+        name = "Intro studio",
+        builtinEffect = "INTRO_CHIME",
+        durationMs = 2100L,
+        accent = JingleAccent.OLIVE
+    ),
+    JingleItem(
+        id = "jingle_builtin_whoosh",
+        name = "Transition",
+        builtinEffect = "TRANSITION_SWEEP",
+        durationMs = 1100L,
+        accent = JingleAccent.AMBER
+    ),
+    JingleItem(
+        id = "jingle_builtin_sting",
+        name = "Fin flash",
+        builtinEffect = "OUTRO_STING",
+        durationMs = 1600L,
+        accent = JingleAccent.EMERALD
+    )
+)
 
 enum class TalkMode(val label: String, val shortLabel: String) {
     END_OF_TRACK("À la fin du titre", "Fin du titre"),
@@ -97,11 +150,12 @@ data class MixerState(
     val selectedMicInputId: Int? = null,
     val micVolume: Float = 1.0f,
     val micMuted: Boolean = false,
-    val enabledMusicSources: Set<AudioSourceType> = setOf(AudioSourceType.DEVICE_MEDIA),
-    val deviceMusicVolume: Float = 1.0f,
+    val enabledMusicSources: Set<AudioSourceType> = setOf(AudioSourceType.LOCAL_FILES),
     val localFilesVolume: Float = 1.0f,
     val streamVolume: Float = 1.0f,
     val musicMuted: Boolean = false,
+    val jingleVolume: Float = 1.0f,
+    val jingleMuted: Boolean = false,
     val enabledOutputDeviceIds: Set<Int> = emptySet(),
     val webRadioOutputEnabled: Boolean = false,
     val localWifiOutputEnabled: Boolean = false,
@@ -109,7 +163,6 @@ data class MixerState(
     val masterMuted: Boolean = false
 ) {
     fun volumeFor(source: AudioSourceType): Float = when (source) {
-        AudioSourceType.DEVICE_MEDIA -> deviceMusicVolume
         AudioSourceType.LOCAL_FILES -> localFilesVolume
         AudioSourceType.EXTERNAL_STREAM -> streamVolume
     }
@@ -120,8 +173,11 @@ data class MixerState(
         return (volumeFor(source) * masterVolume).coerceIn(0f, 1f)
     }
 
+    val effectiveJingleVolume: Float
+        get() = if (masterMuted || jingleMuted) 0f else (jingleVolume * masterVolume).coerceIn(0f, 1.5f)
+
     val totalActiveOutputsCount: Int
-        get() = enabledOutputDeviceIds.size +
+        get() = (if (enabledOutputDeviceIds.isNotEmpty()) 1 else 0) +
             (if (webRadioOutputEnabled) 1 else 0) +
             (if (localWifiOutputEnabled) 1 else 0)
 }
@@ -144,14 +200,14 @@ data class AudioTrackItem(
 @Immutable
 data class NowPlayingInfo(
     val title: String = "Aucun titre en cours",
-    val artist: String = "Lancez une musique ou choisissez une source",
+    val artist: String = "Choisissez un fichier audio ou une radio",
     val album: String = "",
     val sourceApp: String = "",
     val durationMs: Long = 0L,
     val positionMs: Long = 0L,
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,
-    val sourceType: AudioSourceType = AudioSourceType.DEVICE_MEDIA,
+    val sourceType: AudioSourceType = AudioSourceType.LOCAL_FILES,
     val artworkBitmap: Bitmap? = null,
     val trackId: String = ""
 ) {
@@ -164,7 +220,7 @@ data class NowPlayingInfo(
 
 @Immutable
 data class IcecastConfig(
-    val host: String = "stream.onair.radio",
+    val host: String = "",
     val port: Int = 8000,
     val mountPoint: String = "/live",
     val username: String = "source",
@@ -180,7 +236,11 @@ data class IcecastConfig(
 @Immutable
 data class LocalServerConfig(
     val port: Int = 8080,
-    val stationName: String = "OnAir Local"
+    val stationName: String = "OnAir Local",
+    val localNetworkOnly: Boolean = true,
+    val requireAuth: Boolean = false,
+    val authToken: String = "",
+    val maxClients: Int = 8
 )
 
 @Immutable
@@ -194,16 +254,23 @@ data class RadioSettings(
     val micGain: Float = 1.0f,
     val autoUpdateStreamMetadata: Boolean = true,
     val metadataTemplate: String = "{radio} • {artiste} - {titre} ({heure})",
-    val keepScreenOnWhileLive: Boolean = true
+    val keepScreenOnWhileLive: Boolean = true,
+    val broadcastLocalWifiEnabled: Boolean = true,
+    val broadcastIcecastEnabled: Boolean = false,
+    val phoneOutputEnabled: Boolean = true
 )
 
 @Immutable
 data class BroadcastTelemetry(
     val bytesSent: Long = 0L,
     val connectedListeners: Int = 0,
+    val localListeners: Int = 0,
+    val icecastConnected: Boolean = false,
+    val activeCodecLabel: String = "AAC 128 kbps",
     val micLevelNormalized: Float = 0f,
     val micDb: Float = -60f,
     val musicLevelNormalized: Float = 0f,
+    val musicDb: Float = -60f,
     val micElapsedMs: Long = 0L,
     val localServerIp: String? = null,
     val streamLog: String = "Prêt à diffuser",
@@ -236,7 +303,7 @@ data class SemVerEvaluation(
 @Immutable
 data class RadioUiState(
     val selectedTab: StudioTab = StudioTab.STUDIO,
-    val activeSource: AudioSourceType = AudioSourceType.DEVICE_MEDIA,
+    val activeSource: AudioSourceType = AudioSourceType.LOCAL_FILES,
     val activeBroadcastModes: Set<BroadcastOutputMode> = setOf(BroadcastOutputMode.DEVICE_OUTPUT),
     val mixer: MixerState = MixerState(),
     val talkState: TalkState = TalkState.IDLE,
@@ -249,6 +316,9 @@ data class RadioUiState(
     val currentLocalIndex: Int = -1,
     val savedStreams: List<AudioTrackItem> = emptyList(),
     val currentStreamId: String? = null,
+    val jingles: List<JingleItem> = defaultPresetJingles(),
+    val activeJingleIds: Set<String> = emptySet(),
+    val jingleProgressById: Map<String, Float> = emptyMap(),
     val inputDevices: List<InputDeviceItem> = emptyList(),
     val outputDevices: List<OutputDeviceItem> = emptyList(),
     val selectedOutputDeviceId: Int? = null,
@@ -259,7 +329,6 @@ data class RadioUiState(
     val isMasterOnAir: Boolean = false,
     val telemetry: BroadcastTelemetry = BroadcastTelemetry(),
     val settings: RadioSettings = RadioSettings(),
-    val hasNotificationAccess: Boolean = false,
     val hasMicPermission: Boolean = false,
     val hasBluetoothPermission: Boolean = true,
     val isTransitioningCue: Boolean = false,
@@ -268,13 +337,28 @@ data class RadioUiState(
 )
 
 fun defaultSemVerInfo(): SemVerEvaluation = SemVerEvaluation(
-    versionName = "1.3.0",
-    versionCode = 4,
+    versionName = "1.4.0",
+    versionCode = 5,
     appId = "fr.galaxie.radio",
-    majorJustification = "1 — Données, playlists et réglages Icecast/Wi-Fi 100 % rétrocompatibles (même identifiant d'application).",
-    minorJustification = "3 — Identité OnAir (#8C935D) avec icône tour radio adaptative, relais PCM temps réel des flux externes vers la radio (avec lecture des métadonnées ICY entrantes) et envoi des métadonnées ICY en ligne sur le flux Wi-Fi local.",
-    patchJustification = "0 — Livraison groupée intégrant aussi les correctifs de l'envoi Icecast2 (en-têtes Host:port, encodage %20, lecture de réponse HTTP et diagnostic d'envoi).",
+    majorJustification = "1 — Données, playlists et réglages Icecast/Wi-Fi rétrocompatibles (migration transparente des secrets vers Android Keystore).",
+    minorJustification = "4 — Ajout de l'encodeur AAC-LC ADTS réel (MediaCodec), du chiffrement AES-256-GCM des mots de passe, des réglages Icecast (SSL/TLS, genre, description, public, bitrate) et de la sécurité serveur Wi-Fi local (réseau local seul, jeton d'accès, limite de clients).",
+    patchJustification = "0 — Livraison groupée des lots 1 à 7 intégrant aussi l'honnêteté UX (source téléphone métadonnées seules, vu-mètre PCM réel, auditeurs distingués), le cycle de vie service, la synchronisation seek/pause, la configuration réseau ciblée et les tests unitaires.",
     changelog = listOf(
+        SemVerChange(
+            version = "1.4.0",
+            date = "Déc. 2026",
+            typeLabel = "ENCODEUR AAC, SÉCURITÉ & ROBUSTESSE",
+            summary = "Audit complet Lots 1 à 7 : vrai flux AAC, Keystore, serveur local sécurisé et service dédié",
+            details = listOf(
+                "Source « Téléphone » étiquetée honnêtement (métadonnées seules), vu-mètre musique branché sur le PCM réel (RMS/dBFS) et sélection claire d'une seule source / sortie physique",
+                "Encodeur matériel MediaCodec AAC-LC ADTS respectant bitrateKbps, partagé entre Icecast et le serveur Wi-Fi local (fallback WAV explicite si indisponible)",
+                "Mot de passe Icecast et jeton local chiffrés via Android Keystore (exclus des sauvegardes), TLS avec SNI + vérification du certificat, assainissement CRLF et déduplication des métadonnées",
+                "Serveur Wi-Fi local durci : option réseau local uniquement, authentification Bearer/?token=, limite de clients, HTML échappé, CORS * retiré, lecture d'en-têtes bornée et file non bloquante par client",
+                "Moteurs possédés par RadioBroadcastService, START_NOT_STICKY (jamais « EN DIRECT » sans flux réel), type foreground microphone dès le départ et bouton Stop autonome",
+                "Synchronisation seek/pause sans rafale sur fichiers locaux, rebuffering propre du relais externe, jetons anti-courses start/stop, vérification AudioRecord.startRecording() et MediaPlayer protégé",
+                "Hygiène : permissions WAKE_LOCK et ACCESS_WIFI_STATE retirées, networkSecurityConfig ciblé (redirections HTTPS→HTTP refusées), namespace fr.galaxie.radio, keepScreenOnWhileLive appliqué, minification release et tests unitaires"
+            )
+        ),
         SemVerChange(
             version = "1.3.0",
             date = "Déc. 2026",

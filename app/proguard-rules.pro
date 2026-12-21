@@ -12,10 +12,15 @@
 #   public *;
 #}
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Keep OnAir components referenced from AndroidManifest or reflection
+-keep class com.example.MainActivity { *; }
+-keep class com.example.radio.RadioBroadcastService { *; }
+-keep class com.example.radio.RadioMediaListenerService { *; }
+-keep class com.example.model.** { *; }
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Keep AndroidX DataStore / Coroutines / Media callbacks
+-keepclassmembers class * extends android.app.Service {
+    public *;
+}
+-keepattributes SourceFile,LineNumberTable
+-renamesourcefileattribute SourceFile
