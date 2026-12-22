@@ -138,6 +138,20 @@ class WebradioStreamEngine(private val context: Context) {
     @Volatile
     private var lastMusicMeterMs: Long = 0L
 
+    @Volatile
+    var onPrompterTextReceived: ((String) -> Unit)? = null
+
+    @Volatile
+    private var currentPrompterText: String = ""
+
+    @Volatile
+    private var currentPrompterUpdatedAtMs: Long = 0L
+
+    fun updatePrompterText(text: String) {
+        currentPrompterText = text
+        currentPrompterUpdatedAtMs = System.currentTimeMillis()
+    }
+
     // Shared real-time AAC-LC ADTS encoder (fallback to WAV PCM only if MediaCodec fails)
     private val encoderLock = Any()
     private var aacEncoder: AacAdtsEncoder? = null
@@ -912,6 +926,8 @@ class WebradioStreamEngine(private val context: Context) {
             val requestLine = headerLines.first()
             var wantsIcyMetadata = false
             var bearerToken: String? = null
+            var contentLength = 0
+            var contentTypeHeader: String? = null
             for (i in 1 until headerLines.size) {
                 val line = headerLines[i]
                 if (line.startsWith("Icy-MetaData:", ignoreCase = true) && line.contains("1")) {
@@ -921,6 +937,10 @@ class WebradioStreamEngine(private val context: Context) {
                     if (value.startsWith("Bearer ", ignoreCase = true)) {
                         bearerToken = value.substring(7).trim()
                     }
+                } else if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                    contentLength = line.substringAfter(':', "").trim().toIntOrNull() ?: 0
+                } else if (line.startsWith("Content-Type:", ignoreCase = true)) {
+                    contentTypeHeader = line.substringAfter(':', "").trim()
                 }
             }
 
@@ -1005,7 +1025,7 @@ class WebradioStreamEngine(private val context: Context) {
                         .put("maxClients", cfg.maxClients)
                         .put("codec", _activeCodecLabel.value)
                         .put("metadataStatus", _metadataStatus.value.status)
-                        .put("version", "1.4.0")
+                        .put("version", "1.5.0")
                         .toString()
                     val body = json.toByteArray(Charsets.UTF_8)
                     val response = buildString {
@@ -1020,6 +1040,78 @@ class WebradioStreamEngine(private val context: Context) {
                     out.write(body)
                     out.flush()
                     socket.close()
+                }
+                "/prompter" -> {
+                    when (method) {
+                        "POST", "PUT" -> {
+                            if (contentLength <= 0 || contentLength > PrompterTextParser.MAX_TEXT_BYTES) {
+                                sendSimpleHttpError(
+                                    out,
+                                    if (contentLength > PrompterTextParser.MAX_TEXT_BYTES) "413 Payload Too Large" else "400 Bad Request",
+                                    "Taille du texte prompteur invalide (max 64 Ko)."
+                                )
+                                socket.close()
+                                return
+                            }
+                            val input = socket.getInputStream()
+                            val rawBody = ByteArray(contentLength)
+                            var offset = 0
+                            while (offset < contentLength) {
+                                val read = input.read(rawBody, offset, contentLength - offset)
+                                if (read <= 0) break
+                                offset += read
+                            }
+                            val extracted = PrompterTextParser.extractText(
+                                rawBody = String(rawBody, 0, offset, Charsets.UTF_8),
+                                contentType = contentTypeHeader
+                            )
+                            currentPrompterText = extracted
+                            currentPrompterUpdatedAtMs = System.currentTimeMillis()
+                            onPrompterTextReceived?.invoke(extracted)
+
+                            val body = JSONObject()
+                                .put("ok", true)
+                                .put("length", extracted.length)
+                                .put("updatedAt", currentPrompterUpdatedAtMs)
+                                .toString()
+                                .toByteArray(Charsets.UTF_8)
+                            val response = buildString {
+                                append("HTTP/1.1 200 OK\r\n")
+                                append("Content-Type: application/json; charset=utf-8\r\n")
+                                append("Content-Length: ${body.size}\r\n")
+                                append("Cache-Control: no-store\r\n")
+                                append("Connection: close\r\n")
+                                append("\r\n")
+                            }
+                            out.write(response.toByteArray(Charsets.UTF_8))
+                            out.write(body)
+                            out.flush()
+                            socket.close()
+                        }
+                        "GET", "HEAD" -> {
+                            val body = JSONObject()
+                                .put("text", currentPrompterText)
+                                .put("updatedAt", currentPrompterUpdatedAtMs)
+                                .toString()
+                                .toByteArray(Charsets.UTF_8)
+                            val response = buildString {
+                                append("HTTP/1.1 200 OK\r\n")
+                                append("Content-Type: application/json; charset=utf-8\r\n")
+                                append("Content-Length: ${body.size}\r\n")
+                                append("Cache-Control: no-store\r\n")
+                                append("Connection: close\r\n")
+                                append("\r\n")
+                            }
+                            out.write(response.toByteArray(Charsets.UTF_8))
+                            if (method == "GET") out.write(body)
+                            out.flush()
+                            socket.close()
+                        }
+                        else -> {
+                            sendSimpleHttpError(out, "405 Method Not Allowed", "Utilisez GET, POST ou PUT.")
+                            socket.close()
+                        }
+                    }
                 }
                 else -> {
                     val safeStation = HttpSecurityUtils.escapeHtml(currentStationName)
@@ -1052,7 +1144,7 @@ class WebradioStreamEngine(private val context: Context) {
                             <div>
                               <button class="btn" onclick="restart()">Relancer le direct</button>
                             </div>
-                            <div class="sub" id="info">Flux local · $safeCodec · v1.4.0</div>
+                            <div class="sub" id="info">Flux local · $safeCodec · v1.5.0</div>
                           </div>
                           <script>
                             const qs = window.location.search || '';

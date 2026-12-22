@@ -815,6 +815,11 @@ fun SettingsMicrophoneContent(
             checked = s.micMonitorEnabled,
             onCheckedChange = { onUpdateSettings(s.copy(micMonitorEnabled = it)) }
         )
+        ToggleSettingRow(
+            title = "Transcription en direct (moteur Android)",
+            checked = s.liveTranscriptionEnabled,
+            onCheckedChange = { onUpdateSettings(s.copy(liveTranscriptionEnabled = it)) }
+        )
     }
 
     Spacer(modifier = Modifier.height(14.dp))

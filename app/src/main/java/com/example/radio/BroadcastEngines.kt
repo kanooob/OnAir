@@ -39,6 +39,13 @@ class BroadcastEngines(context: Context) {
     @Volatile
     var onPlaybackError: ((String) -> Unit)? = null
 
+    @Volatile
+    var onPrompterTextReceived: ((String) -> Unit)? = null
+        set(value) {
+            field = value
+            streamEngine.onPrompterTextReceived = value
+        }
+
     val externalStreamRelay = ExternalStreamPcmRelay(
         onPcmFrame = { samples, count ->
             streamEngine.pushMusicPcmShorts(samples, count)

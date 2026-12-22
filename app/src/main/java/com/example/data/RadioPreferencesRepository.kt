@@ -15,6 +15,9 @@ import com.example.model.JingleItem
 import com.example.model.LocalServerConfig
 import com.example.model.MixerState
 import com.example.model.MusicFolderItem
+import com.example.model.PrompterConfig
+import com.example.model.PrompterSourceMode
+import com.example.model.PrompterTextTone
 import com.example.model.RadioSettings
 import com.example.model.TalkMode
 import com.example.model.defaultPresetJingles
@@ -37,7 +40,8 @@ data class PersistedRadioState(
     val savedStreams: List<AudioTrackItem> = defaultPresetStreams(),
     val jingles: List<JingleItem> = defaultPresetJingles(),
     val lastSource: AudioSourceType = AudioSourceType.LOCAL_FILES,
-    val talkMode: TalkMode = TalkMode.VOICE_OVER
+    val talkMode: TalkMode = TalkMode.VOICE_OVER,
+    val prompter: PrompterConfig = PrompterConfig()
 )
 
 class RadioPreferencesRepository(private val context: Context) {
@@ -76,6 +80,20 @@ class RadioPreferencesRepository(private val context: Context) {
         val BROADCAST_LOCAL_WIFI = booleanPreferencesKey("broadcast_local_wifi_target")
         val BROADCAST_ICECAST = booleanPreferencesKey("broadcast_icecast_target")
         val PHONE_OUTPUT_ENABLED = booleanPreferencesKey("phone_output_enabled")
+        val LIVE_TRANSCRIPTION_ENABLED = booleanPreferencesKey("live_transcription_enabled")
+
+        val PROMPTER_ENABLED = booleanPreferencesKey("prompter_enabled")
+        val PROMPTER_SOURCE_MODE = stringPreferencesKey("prompter_source_mode")
+        val PROMPTER_LOCAL_TEXT = stringPreferencesKey("prompter_local_text")
+        val PROMPTER_NETWORK_URL = stringPreferencesKey("prompter_network_url")
+        val PROMPTER_POLL_SEC = intPreferencesKey("prompter_poll_sec")
+        val PROMPTER_FONT_SP = floatPreferencesKey("prompter_font_sp")
+        val PROMPTER_SPEED = floatPreferencesKey("prompter_speed")
+        val PROMPTER_LINE_MULT = floatPreferencesKey("prompter_line_mult")
+        val PROMPTER_MIRROR = booleanPreferencesKey("prompter_mirror")
+        val PROMPTER_GUIDE = booleanPreferencesKey("prompter_guide")
+        val PROMPTER_CENTER = booleanPreferencesKey("prompter_center")
+        val PROMPTER_TONE = stringPreferencesKey("prompter_tone")
 
         val MIXER_ENABLED_SOURCES = stringPreferencesKey("mixer_enabled_sources")
         val MIXER_MIC_VOL = floatPreferencesKey("mixer_mic_vol")
@@ -146,7 +164,8 @@ class RadioPreferencesRepository(private val context: Context) {
             keepScreenOnWhileLive = prefs[Keys.KEEP_SCREEN_ON] ?: true,
             broadcastLocalWifiEnabled = prefs[Keys.BROADCAST_LOCAL_WIFI] ?: true,
             broadcastIcecastEnabled = prefs[Keys.BROADCAST_ICECAST] ?: false,
-            phoneOutputEnabled = prefs[Keys.PHONE_OUTPUT_ENABLED] ?: true
+            phoneOutputEnabled = prefs[Keys.PHONE_OUTPUT_ENABLED] ?: true,
+            liveTranscriptionEnabled = prefs[Keys.LIVE_TRANSCRIPTION_ENABLED] ?: true
         )
 
         val enabledSources = prefs[Keys.MIXER_ENABLED_SOURCES]
@@ -188,6 +207,29 @@ class RadioPreferencesRepository(private val context: Context) {
             runCatching { TalkMode.valueOf(name) }.getOrNull()
         } ?: TalkMode.VOICE_OVER
 
+        val prompterSource = prefs[Keys.PROMPTER_SOURCE_MODE]?.let { name ->
+            runCatching { PrompterSourceMode.valueOf(name) }.getOrNull()
+        } ?: PrompterSourceMode.LOCAL
+
+        val prompterTone = prefs[Keys.PROMPTER_TONE]?.let { name ->
+            runCatching { PrompterTextTone.valueOf(name) }.getOrNull()
+        } ?: PrompterTextTone.IVORY
+
+        val prompter = PrompterConfig(
+            enabled = prefs[Keys.PROMPTER_ENABLED] ?: false,
+            sourceMode = prompterSource,
+            localText = prefs[Keys.PROMPTER_LOCAL_TEXT].orEmpty(),
+            networkUrl = prefs[Keys.PROMPTER_NETWORK_URL].orEmpty(),
+            networkPollSeconds = (prefs[Keys.PROMPTER_POLL_SEC] ?: 10).coerceIn(0, 300),
+            fontSizeSp = (prefs[Keys.PROMPTER_FONT_SP] ?: 22f).coerceIn(14f, 42f),
+            scrollSpeedPxPerSec = (prefs[Keys.PROMPTER_SPEED] ?: 36f).coerceIn(0f, 140f),
+            lineHeightMultiplier = (prefs[Keys.PROMPTER_LINE_MULT] ?: 1.45f).coerceIn(1.15f, 2.0f),
+            mirrorHorizontal = prefs[Keys.PROMPTER_MIRROR] ?: false,
+            showReadingGuide = prefs[Keys.PROMPTER_GUIDE] ?: true,
+            alignCenter = prefs[Keys.PROMPTER_CENTER] ?: false,
+            textTone = prompterTone
+        )
+
         PersistedRadioState(
             icecastConfig = icecast,
             localServerConfig = localServer,
@@ -198,7 +240,8 @@ class RadioPreferencesRepository(private val context: Context) {
             savedStreams = savedStreams,
             jingles = jingles,
             lastSource = lastSource,
-            talkMode = talkMode
+            talkMode = talkMode,
+            prompter = prompter
         )
     }
 
@@ -258,6 +301,7 @@ class RadioPreferencesRepository(private val context: Context) {
             prefs[Keys.BROADCAST_LOCAL_WIFI] = settings.broadcastLocalWifiEnabled
             prefs[Keys.BROADCAST_ICECAST] = settings.broadcastIcecastEnabled
             prefs[Keys.PHONE_OUTPUT_ENABLED] = settings.phoneOutputEnabled
+            prefs[Keys.LIVE_TRANSCRIPTION_ENABLED] = settings.liveTranscriptionEnabled
         }
     }
 
@@ -294,6 +338,23 @@ class RadioPreferencesRepository(private val context: Context) {
     suspend fun saveTalkMode(mode: TalkMode) {
         context.radioDataStore.edit { prefs ->
             prefs[Keys.TALK_MODE] = mode.name
+        }
+    }
+
+    suspend fun savePrompter(config: PrompterConfig) {
+        context.radioDataStore.edit { prefs ->
+            prefs[Keys.PROMPTER_ENABLED] = config.enabled
+            prefs[Keys.PROMPTER_SOURCE_MODE] = config.sourceMode.name
+            prefs[Keys.PROMPTER_LOCAL_TEXT] = config.localText
+            prefs[Keys.PROMPTER_NETWORK_URL] = config.networkUrl
+            prefs[Keys.PROMPTER_POLL_SEC] = config.networkPollSeconds.coerceIn(0, 300)
+            prefs[Keys.PROMPTER_FONT_SP] = config.fontSizeSp.coerceIn(14f, 42f)
+            prefs[Keys.PROMPTER_SPEED] = config.scrollSpeedPxPerSec.coerceIn(0f, 140f)
+            prefs[Keys.PROMPTER_LINE_MULT] = config.lineHeightMultiplier.coerceIn(1.15f, 2.0f)
+            prefs[Keys.PROMPTER_MIRROR] = config.mirrorHorizontal
+            prefs[Keys.PROMPTER_GUIDE] = config.showReadingGuide
+            prefs[Keys.PROMPTER_CENTER] = config.alignCenter
+            prefs[Keys.PROMPTER_TONE] = config.textTone.name
         }
     }
 

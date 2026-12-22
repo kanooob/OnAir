@@ -21,9 +21,11 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Podcasts
+import androidx.compose.material.icons.filled.Radio
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Stop
@@ -39,6 +41,10 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -53,13 +59,18 @@ import androidx.compose.ui.unit.dp
 import com.example.model.AudioSourceType
 import com.example.model.ConnectionState
 import com.example.model.JingleItem
+import com.example.model.PrompterConfig
 import com.example.model.RadioUiState
 import com.example.model.StudioTab
 import com.example.model.TalkMode
 import com.example.model.TalkState
+import com.example.ui.components.LiveTranscriptionCard
 import com.example.ui.components.OnAirBadge
+import com.example.ui.components.PrompterFullscreenDialog
+import com.example.ui.components.PrompterSettingsDialog
 import com.example.ui.components.SourcePillSelector
 import com.example.ui.components.StudioJingleBoardCard
+import com.example.ui.components.StudioPrompterCard
 import com.example.ui.components.TalkControlHeroCard
 import com.example.ui.components.formatDuration
 import com.example.ui.theme.BroadcastCyan
@@ -95,6 +106,13 @@ fun StudioScreen(
     onStopAllJingles: () -> Unit,
     onPickJingles: () -> Unit,
     onRequestMicPermission: () -> Unit,
+    onToggleLiveTranscription: (Boolean) -> Unit,
+    onClearTranscription: () -> Unit,
+    onRetryTranscription: () -> Unit,
+    onTogglePrompterEnabled: (Boolean) -> Unit,
+    onUpdatePrompterConfig: (PrompterConfig) -> Unit,
+    onRefreshPrompterNetwork: () -> Unit,
+    onNotify: (String) -> Unit,
     onNavigateToTab: (StudioTab) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -103,6 +121,16 @@ fun StudioScreen(
     val isConnecting = state.icecastConnection is ConnectionState.Connecting ||
         state.localServerConnection is ConnectionState.Connecting
     val isLive = isBroadcasting || state.talkState == TalkState.LIVE_MIC
+
+    var showPrompterSettings by remember { mutableStateOf(false) }
+    var showPrompterFullscreen by remember { mutableStateOf(false) }
+
+    val localPushEndpoint = if (state.localServerConnection is ConnectionState.Live) {
+        val ip = state.telemetry.localServerIp ?: "127.0.0.1"
+        val cfg = state.localServerConfig
+        val suffix = if (cfg.requireAuth && cfg.authToken.isNotBlank()) "?token=${cfg.authToken}" else ""
+        "http://$ip:${cfg.port}/prompter$suffix"
+    } else null
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -250,7 +278,59 @@ fun StudioScreen(
             )
         }
 
+        // Live Transcription directly underneath the live microphone card
+        if (state.talkState == TalkState.LIVE_MIC) {
+            item {
+                LiveTranscriptionCard(
+                    enabled = state.settings.liveTranscriptionEnabled,
+                    transcription = state.transcription,
+                    onToggleEnabled = onToggleLiveTranscription,
+                    onClear = onClearTranscription,
+                    onRetry = onRetryTranscription,
+                    onCopyAll = { onNotify("Transcription copiée") }
+                )
+            }
+        }
+
+        // Optional & configurable Studio Teleprompter (local text or network)
+        item {
+            StudioPrompterCard(
+                config = state.prompter,
+                networkState = state.prompterNetwork,
+                onToggleEnabled = onTogglePrompterEnabled,
+                onOpenSettings = { showPrompterSettings = true },
+                onOpenFullscreen = { showPrompterFullscreen = true },
+                onRefreshNetwork = onRefreshPrompterNetwork,
+                localPushEndpoint = localPushEndpoint
+            )
+        }
+
         item { Spacer(modifier = Modifier.height(10.dp)) }
+    }
+
+    if (showPrompterSettings) {
+        PrompterSettingsDialog(
+            config = state.prompter,
+            networkState = state.prompterNetwork,
+            localPushEndpoint = localPushEndpoint,
+            onSave = onUpdatePrompterConfig,
+            onRefreshNetwork = { url ->
+                onUpdatePrompterConfig(state.prompter.copy(networkUrl = url))
+                onRefreshPrompterNetwork()
+            },
+            onNotify = onNotify,
+            onDismiss = { showPrompterSettings = false }
+        )
+    }
+
+    if (showPrompterFullscreen) {
+        PrompterFullscreenDialog(
+            config = state.prompter,
+            networkState = state.prompterNetwork,
+            onUpdateConfig = onUpdatePrompterConfig,
+            onOpenSettings = { showPrompterSettings = true },
+            onDismiss = { showPrompterFullscreen = false }
+        )
     }
 }
 
@@ -273,26 +353,18 @@ private fun NowPlayingCleanCard(
         border = BorderStroke(1.dp, StudioHairlineSoft),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Box {
-            Image(
-                painter = painterResource(id = R.drawable.img_studio_banner),
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                alpha = 0.22f,
-                modifier = Modifier.matchParentSize()
-            )
-            Box(
-                modifier = Modifier
-                    .matchParentSize()
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(
-                                StudioRack.copy(alpha = 0.65f),
-                                StudioRack.copy(alpha = 0.96f)
-                            )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.verticalGradient(
+                        listOf(
+                            StudioRackElevated.copy(alpha = 0.72f),
+                            StudioRack
                         )
                     )
-            )
+                )
+        ) {
             Column(modifier = Modifier.padding(16.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -334,12 +406,26 @@ private fun NowPlayingCleanCard(
                                 modifier = Modifier.fillMaxSize()
                             )
                         } else {
-                            Image(
-                                painter = painterResource(id = R.drawable.img_default_cover),
-                                contentDescription = "Pochette par défaut",
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(
+                                        Brush.linearGradient(
+                                            listOf(
+                                                StudioRackElevated,
+                                                StudioObsidian
+                                            )
+                                        )
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (isLiveStream) Icons.Filled.Radio else Icons.Filled.MusicNote,
+                                    contentDescription = if (isLiveStream) "Flux radio" else "Piste audio",
+                                    tint = BroadcastCyan,
+                                    modifier = Modifier.size(30.dp)
+                                )
+                            }
                         }
                         if (np.isBuffering) {
                             Box(

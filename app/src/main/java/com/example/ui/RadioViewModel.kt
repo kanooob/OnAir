@@ -22,6 +22,8 @@ import com.example.model.JingleItem
 import com.example.model.LocalServerConfig
 import com.example.model.MixerState
 import com.example.model.MusicFolderItem
+import com.example.model.PrompterConfig
+import com.example.model.PrompterSourceMode
 import com.example.model.RadioSettings
 import com.example.model.RadioUiState
 import com.example.model.StudioTab
@@ -30,7 +32,9 @@ import com.example.model.TalkState
 import com.example.radio.BroadcastServiceHost
 import com.example.radio.FolderScanner
 import com.example.radio.MetadataFormatter
+import com.example.radio.PrompterNetworkClient
 import com.example.radio.RadioBroadcastService
+import com.example.radio.SpeechTranscriptionEngine
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -39,6 +43,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class RadioViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -53,6 +60,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     private val localPcmDecoder get() = engines.localPcmDecoder
     private val externalStreamRelay get() = engines.externalStreamRelay
     private val playerEngine get() = engines.playerEngine
+    private val speechEngine = SpeechTranscriptionEngine(appContext)
 
     private val _uiState = MutableStateFlow(RadioUiState())
     val uiState: StateFlow<RadioUiState> = _uiState.asStateFlow()
@@ -61,6 +69,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     private var bannerJob: Job? = null
     private var musicEnergyJob: Job? = null
     private var metadataClockJob: Job? = null
+    private var prompterPollJob: Job? = null
     private var focusRequest: AudioFocusRequest? = null
     private var lastMetadataSent: String = ""
 
@@ -89,10 +98,28 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         engines.onPlaybackError = { msg ->
             viewModelScope.launch { showBanner(msg) }
         }
+        engines.onPrompterTextReceived = { text ->
+            viewModelScope.launch {
+                val time = formatNowTime()
+                _uiState.update { cur ->
+                    cur.copy(
+                        prompterNetwork = cur.prompterNetwork.copy(
+                            receivedText = text,
+                            isFetching = false,
+                            lastSyncedAt = time,
+                            lastSourceLabel = "Wi-Fi local (/prompter)",
+                            errorMessage = null
+                        )
+                    )
+                }
+                showBanner("Texte reçu sur le prompteur ($time)")
+            }
+        }
 
         RadioBroadcastService.onStopRequested = {
             viewModelScope.launch {
                 abandonAudioFocus()
+                speechEngine.stop()
                 _uiState.update {
                     it.copy(
                         talkState = TalkState.IDLE,
@@ -130,11 +157,16 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                     savedStreams = saved.savedStreams,
                     jingles = saved.jingles,
                     activeSource = saved.lastSource,
-                    talkMode = saved.talkMode
+                    talkMode = saved.talkMode,
+                    prompter = saved.prompter
                 )
             }
+            streamEngine.updatePrompterText(
+                if (saved.prompter.sourceMode == PrompterSourceMode.LOCAL) saved.prompter.localText else ""
+            )
             applyMixerToEngines()
             refreshFormattedMetadata(forceSend = false)
+            restartPrompterPolling()
         }
 
         observeRouting()
@@ -142,6 +174,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         observeExternalRelayState()
         observeJingles()
         observeMicTelemetry()
+        observeTranscription()
         observeStreamEngine()
         startMusicMeterTicker()
         startMetadataClockTicker()
@@ -262,6 +295,14 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 if (mic.error != null) showBanner(mic.error)
+            }
+        }
+    }
+
+    private fun observeTranscription() {
+        viewModelScope.launch {
+            speechEngine.state.collect { tState ->
+                _uiState.update { it.copy(transcription = tState) }
             }
         }
     }
@@ -1204,6 +1245,9 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                         isTransitioningCue = false
                     )
                 }
+                if (_uiState.value.settings.liveTranscriptionEnabled) {
+                    speechEngine.start()
+                }
                 refreshFormattedMetadata(forceSend = true)
                 updateForegroundServiceNotification()
                 if (voiceOver) {
@@ -1237,6 +1281,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         val state = _uiState.value
         val wasVoiceOver = state.isVoiceOverActive
         _uiState.update { it.copy(talkState = TalkState.RESUMING) }
+        speechEngine.stop()
         micEngine.stop()
 
         if (wasVoiceOver) {
@@ -1348,6 +1393,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopAllBroadcast() {
+        speechEngine.stop()
         micEngine.stop()
         jingleEngine.stopAll()
         localPcmDecoder.stop()
@@ -1369,11 +1415,120 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateSettings(settings: RadioSettings) {
+        val prevTranscription = _uiState.value.settings.liveTranscriptionEnabled
         _uiState.update { it.copy(settings = settings) }
+        if (prevTranscription != settings.liveTranscriptionEnabled) {
+            if (settings.liveTranscriptionEnabled && _uiState.value.talkState == TalkState.LIVE_MIC) {
+                speechEngine.start()
+            } else if (!settings.liveTranscriptionEnabled) {
+                speechEngine.stop()
+            }
+        }
         applyMixerToEngines()
         refreshFormattedMetadata(forceSend = true)
         viewModelScope.launch { repository.saveSettings(settings) }
     }
+
+    fun setLiveTranscriptionEnabled(enabled: Boolean) {
+        val next = _uiState.value.settings.copy(liveTranscriptionEnabled = enabled)
+        updateSettings(next)
+        showBanner(if (enabled) "Transcription en direct activée" else "Transcription désactivée")
+    }
+
+    fun clearTranscription() {
+        speechEngine.clear()
+    }
+
+    fun retryTranscription() {
+        if (_uiState.value.talkState == TalkState.LIVE_MIC && _uiState.value.settings.liveTranscriptionEnabled) {
+            speechEngine.retry()
+        }
+    }
+
+    fun updatePrompterConfig(config: PrompterConfig) {
+        val prev = _uiState.value.prompter
+        _uiState.update { it.copy(prompter = config) }
+        if (config.sourceMode == PrompterSourceMode.LOCAL) {
+            streamEngine.updatePrompterText(config.localText)
+        }
+        viewModelScope.launch { repository.savePrompter(config) }
+        if (prev.enabled != config.enabled ||
+            prev.sourceMode != config.sourceMode ||
+            prev.networkUrl != config.networkUrl ||
+            prev.networkPollSeconds != config.networkPollSeconds
+        ) {
+            restartPrompterPolling()
+        }
+    }
+
+    fun togglePrompterEnabled(enabled: Boolean) {
+        updatePrompterConfig(_uiState.value.prompter.copy(enabled = enabled))
+    }
+
+    fun refreshPrompterFromNetwork(manual: Boolean = false) {
+        val url = _uiState.value.prompter.networkUrl.trim()
+        if (url.isBlank()) {
+            if (manual) showBanner("Saisissez une URL réseau pour le prompteur")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(prompterNetwork = it.prompterNetwork.copy(isFetching = true, errorMessage = null))
+            }
+            val result = PrompterNetworkClient.fetch(url)
+            result.onSuccess { text ->
+                val time = formatNowTime()
+                streamEngine.updatePrompterText(text)
+                _uiState.update { cur ->
+                    cur.copy(
+                        prompterNetwork = cur.prompterNetwork.copy(
+                            receivedText = text,
+                            isFetching = false,
+                            lastSyncedAt = time,
+                            lastSourceLabel = "URL distante",
+                            errorMessage = null
+                        )
+                    )
+                }
+                if (manual) showBanner("Prompteur mis à jour ($time)")
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "Échec de récupération du prompteur"
+                _uiState.update { cur ->
+                    cur.copy(
+                        prompterNetwork = cur.prompterNetwork.copy(
+                            isFetching = false,
+                            errorMessage = msg
+                        )
+                    )
+                }
+                if (manual) showBanner(msg)
+            }
+        }
+    }
+
+    private fun restartPrompterPolling() {
+        prompterPollJob?.cancel()
+        val cfg = _uiState.value.prompter
+        if (!cfg.enabled || cfg.sourceMode != PrompterSourceMode.NETWORK) return
+        val url = cfg.networkUrl.trim()
+        if (url.isBlank()) return
+
+        prompterPollJob = viewModelScope.launch {
+            refreshPrompterFromNetwork(manual = false)
+            val interval = cfg.networkPollSeconds
+            if (interval > 0) {
+                while (true) {
+                    delay(interval * 1000L)
+                    val cur = _uiState.value.prompter
+                    if (!cur.enabled || cur.sourceMode != PrompterSourceMode.NETWORK || cur.networkUrl.isBlank()) break
+                    refreshPrompterFromNetwork(manual = false)
+                }
+            }
+        }
+    }
+
+    private fun formatNowTime(): String =
+        SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
 
     fun dismissBanner() {
         bannerJob?.cancel()
@@ -1453,12 +1608,15 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         musicEnergyJob?.cancel()
         metadataClockJob?.cancel()
+        prompterPollJob?.cancel()
         bannerJob?.cancel()
+        speechEngine.release()
         // Do NOT stop live engines here: RadioBroadcastService owns their lifecycle while on air.
         engines.onExternalRelayMetadata = null
         engines.onExternalRelayError = null
         engines.onLocalTrackCompleted = null
         engines.onPlaybackError = null
+        engines.onPrompterTextReceived = null
         RadioBroadcastService.onStopRequested = null
         super.onCleared()
     }

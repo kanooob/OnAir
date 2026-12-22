@@ -260,6 +260,13 @@ fun GalaxieRadioApp(
                                 onStopAllJingles = viewModel::stopAllJingles,
                                 onPickJingles = { jinglePickerLauncher.launch(arrayOf("audio/*")) },
                                 onRequestMicPermission = requestMicWithNotif,
+                                onToggleLiveTranscription = viewModel::setLiveTranscriptionEnabled,
+                                onClearTranscription = viewModel::clearTranscription,
+                                onRetryTranscription = viewModel::retryTranscription,
+                                onTogglePrompterEnabled = viewModel::togglePrompterEnabled,
+                                onUpdatePrompterConfig = viewModel::updatePrompterConfig,
+                                onRefreshPrompterNetwork = { viewModel.refreshPrompterFromNetwork(manual = true) },
+                                onNotify = viewModel::notify,
                                 onNavigateToTab = viewModel::selectTab,
                                 modifier = contentModifier
                             )

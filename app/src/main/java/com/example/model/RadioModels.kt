@@ -257,7 +257,62 @@ data class RadioSettings(
     val keepScreenOnWhileLive: Boolean = true,
     val broadcastLocalWifiEnabled: Boolean = true,
     val broadcastIcecastEnabled: Boolean = false,
-    val phoneOutputEnabled: Boolean = true
+    val phoneOutputEnabled: Boolean = true,
+    val liveTranscriptionEnabled: Boolean = true
+)
+
+enum class PrompterSourceMode(val label: String) {
+    LOCAL("Texte local"),
+    NETWORK("Réseau")
+}
+
+enum class PrompterTextTone(val label: String) {
+    IVORY("Ivoire"),
+    OLIVE("Olive"),
+    AMBER("Ambre")
+}
+
+@Immutable
+data class PrompterConfig(
+    val enabled: Boolean = false,
+    val sourceMode: PrompterSourceMode = PrompterSourceMode.LOCAL,
+    val localText: String = "",
+    val networkUrl: String = "",
+    val networkPollSeconds: Int = 10,
+    val fontSizeSp: Float = 22f,
+    val scrollSpeedPxPerSec: Float = 36f,
+    val lineHeightMultiplier: Float = 1.45f,
+    val mirrorHorizontal: Boolean = false,
+    val showReadingGuide: Boolean = true,
+    val alignCenter: Boolean = false,
+    val textTone: PrompterTextTone = PrompterTextTone.IVORY
+)
+
+@Immutable
+data class TranscriptionLine(
+    val id: Long,
+    val text: String,
+    val timestampMs: Long
+)
+
+@Immutable
+data class TranscriptionUiState(
+    val isAvailable: Boolean = true,
+    val isListening: Boolean = false,
+    val isUsingOnDevice: Boolean = false,
+    val partialText: String = "",
+    val lines: List<TranscriptionLine> = emptyList(),
+    val statusMessage: String = "Prêt",
+    val errorMessage: String? = null
+)
+
+@Immutable
+data class PrompterNetworkState(
+    val receivedText: String = "",
+    val isFetching: Boolean = false,
+    val lastSyncedAt: String = "",
+    val lastSourceLabel: String = "",
+    val errorMessage: String? = null
 )
 
 @Immutable
@@ -333,17 +388,32 @@ data class RadioUiState(
     val hasBluetoothPermission: Boolean = true,
     val isTransitioningCue: Boolean = false,
     val lastStatusBanner: String? = null,
+    val transcription: TranscriptionUiState = TranscriptionUiState(),
+    val prompter: PrompterConfig = PrompterConfig(),
+    val prompterNetwork: PrompterNetworkState = PrompterNetworkState(),
     val semVerInfo: SemVerEvaluation = defaultSemVerInfo()
 )
 
 fun defaultSemVerInfo(): SemVerEvaluation = SemVerEvaluation(
-    versionName = "1.4.0",
-    versionCode = 5,
+    versionName = "1.5.0",
+    versionCode = 6,
     appId = "fr.galaxie.radio",
-    majorJustification = "1 — Données, playlists et réglages Icecast/Wi-Fi rétrocompatibles (migration transparente des secrets vers Android Keystore).",
-    minorJustification = "4 — Ajout de l'encodeur AAC-LC ADTS réel (MediaCodec), du chiffrement AES-256-GCM des mots de passe, des réglages Icecast (SSL/TLS, genre, description, public, bitrate) et de la sécurité serveur Wi-Fi local (réseau local seul, jeton d'accès, limite de clients).",
-    patchJustification = "0 — Livraison groupée des lots 1 à 7 intégrant aussi l'honnêteté UX (source téléphone métadonnées seules, vu-mètre PCM réel, auditeurs distingués), le cycle de vie service, la synchronisation seek/pause, la configuration réseau ciblée et les tests unitaires.",
+    majorJustification = "1 — Données, playlists, réglages Icecast/Wi-Fi et préférences audio restent entièrement rétrocompatibles (nouvelles clés DataStore avec valeurs par défaut).",
+    minorJustification = "5 — Ajout de la transcription en direct via le moteur natif Android (désactivable, dernière phrase en haut) sous le micro en direct, et ajout d'un prompteur facultatif et paramétrable (texte local préparé ou reçu depuis le réseau).",
+    patchJustification = "0 — Première version de la branche mineure 1.5 intégrant aussi le retrait des images IA du Studio pour un rendu plus sobre.",
     changelog = listOf(
+        SemVerChange(
+            version = "1.5.0",
+            date = "Déc. 2026",
+            typeLabel = "TRANSCRIPTION & PROMPTEUR",
+            summary = "Transcription vocale native Android, prompteur local/réseau et Studio épuré",
+            details = listOf(
+                "Images IA retirées de l'écran Studio (fond et pochette par défaut remplacés par le style natif OnAir)",
+                "Transcription en direct via SpeechRecognizer natif Android sous le module micro (avec bouton activer/désactiver, copie, effacement et dernière phrase affichée en haut)",
+                "Prompteur facultatif et entièrement paramétrable : taille du texte, vitesse de défilement, interligne, miroir horizontal, guide de lecture, alignement, teinte et mode plein écran",
+                "Double source pour le prompteur : texte préparé en local (sauvegardé) ou texte reçu du réseau (URL HTTP/HTTPS en texte brut ou JSON avec rafraîchissement auto + endpoint POST/GET /prompter sur le serveur Wi-Fi local)"
+            )
+        ),
         SemVerChange(
             version = "1.4.0",
             date = "Déc. 2026",
