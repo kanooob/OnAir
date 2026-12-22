@@ -5,6 +5,7 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -110,7 +111,7 @@ class LocalPcmDecoder(
             var fracIndex = 0.0
 
             // Throttle decoder to roughly real-time; reset clock on resume/seek to prevent burst-emit
-            var startWallMs = System.currentTimeMillis()
+            var startWallMs = SystemClock.elapsedRealtime()
             var emittedSamples = 0L
             var wasPaused = false
 
@@ -125,7 +126,7 @@ class LocalPcmDecoder(
                     inputDone = false
                     outputDone = false
                     fracIndex = 0.0
-                    startWallMs = System.currentTimeMillis()
+                    startWallMs = SystemClock.elapsedRealtime()
                     emittedSamples = 0L
                 }
 
@@ -135,7 +136,7 @@ class LocalPcmDecoder(
                     continue
                 } else if (wasPaused) {
                     wasPaused = false
-                    startWallMs = System.currentTimeMillis()
+                    startWallMs = SystemClock.elapsedRealtime()
                     emittedSamples = 0L
                 }
 
@@ -206,7 +207,7 @@ class LocalPcmDecoder(
                                 emittedSamples += outCount
 
                                 val expectedElapsedMs = (emittedSamples * 1000L) / targetRate
-                                val actualElapsedMs = System.currentTimeMillis() - startWallMs
+                                val actualElapsedMs = SystemClock.elapsedRealtime() - startWallMs
                                 val aheadMs = expectedElapsedMs - actualElapsedMs
                                 if (aheadMs > 25L) {
                                     Thread.sleep((aheadMs - 15L).coerceAtMost(80L))

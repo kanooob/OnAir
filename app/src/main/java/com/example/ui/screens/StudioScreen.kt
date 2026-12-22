@@ -315,7 +315,8 @@ fun StudioScreen(
                 onRefreshNetwork = onRefreshPrompterNetwork,
                 onAdvanceQueue = onAdvancePrompterQueue,
                 onClearQueue = onClearPrompterQueue,
-                localPushEndpoint = localPushEndpoint
+                localPushEndpoint = localPushEndpoint,
+                isLocalServerLive = state.localServerConnection is ConnectionState.Live
             )
         }
 

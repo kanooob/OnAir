@@ -23,7 +23,6 @@ import com.example.model.LocalServerConfig
 import com.example.model.MixerState
 import com.example.model.MusicFolderItem
 import com.example.model.PrompterConfig
-import com.example.model.PrompterQueueItem
 import com.example.model.PrompterSourceMode
 import com.example.model.RadioSettings
 import com.example.model.RadioUiState
@@ -33,9 +32,7 @@ import com.example.model.TalkState
 import com.example.radio.BroadcastServiceHost
 import com.example.radio.FolderScanner
 import com.example.radio.MetadataFormatter
-import com.example.radio.PrompterNetworkClient
 import com.example.radio.RadioBroadcastService
-import com.example.radio.SpeechTranscriptionEngine
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -44,10 +41,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import java.util.concurrent.atomic.AtomicLong
 
 class RadioViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -62,7 +55,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     private val localPcmDecoder get() = engines.localPcmDecoder
     private val externalStreamRelay get() = engines.externalStreamRelay
     private val playerEngine get() = engines.playerEngine
-    private val speechEngine = SpeechTranscriptionEngine(appContext)
+    private val speechEngine get() = engines.speechEngine
 
     private val _uiState = MutableStateFlow(RadioUiState())
     val uiState: StateFlow<RadioUiState> = _uiState.asStateFlow()
@@ -71,13 +64,11 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     private var bannerJob: Job? = null
     private var musicEnergyJob: Job? = null
     private var metadataClockJob: Job? = null
-    private var prompterPollJob: Job? = null
     private var focusRequest: AudioFocusRequest? = null
     private var lastMetadataSent: String = ""
-    private val prompterMsgId = AtomicLong(1L)
-    private var lastPolledRawPrompterText: String? = null
     private var lastPreferredKey: String? = null
     private var lastPreferredConnected: Boolean? = null
+    private var lastMicWarning: String? = null
 
     init {
         engines.onExternalRelayMetadata = { title, artist ->
@@ -104,12 +95,9 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         engines.onPlaybackError = { msg ->
             viewModelScope.launch { showBanner(msg) }
         }
-        engines.onPrompterTextReceived = { text ->
+        engines.onPrompterMessageEnqueued = { time ->
             viewModelScope.launch {
-                val time = enqueuePrompterMessage(text, "Wi-Fi local (/prompter)")
-                if (time != null) {
-                    showBanner("Message ajouté au prompteur ($time)")
-                }
+                showBanner("Message ajouté au prompteur ($time)")
             }
         }
 
@@ -162,7 +150,11 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                     selectedOutputDeviceId = resolvedOutId ?: state.selectedOutputDeviceId,
                     savedOutputDevice = resolvedPreferred,
                     mixer = saved.mixer.copy(
-                        selectedMicInputId = state.inputDevices.firstOrNull { it.isActive }?.id,
+                        selectedMicInputId = routingManager.selectedInputIds.value.firstOrNull()
+                            ?: state.inputDevices.firstOrNull { it.isActive }?.id,
+                        selectedMicInputIds = routingManager.selectedInputIds.value.ifEmpty {
+                            state.inputDevices.firstOrNull { it.isActive }?.id?.let { setOf(it) } ?: emptySet()
+                        },
                         enabledOutputDeviceIds = if (saved.settings.phoneOutputEnabled) defaultOutSet else emptySet(),
                         webRadioOutputEnabled = iceLive,
                         localWifiOutputEnabled = localLive
@@ -173,16 +165,15 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                     jingles = saved.jingles,
                     activeSource = saved.lastSource,
                     talkMode = saved.talkMode,
-                    prompter = saved.prompter
+                    prompter = saved.prompter,
+                    prompterNetwork = engines.prompterNetworkState.value,
+                    isPhoneBroadcastLive = engines.phoneBroadcastActive,
+                    talkState = if (micEngine.telemetry.value.isActive) TalkState.LIVE_MIC else state.talkState
                 )
             }
-            streamEngine.setPrompterSecurity(saved.prompter.requireAuth, saved.prompter.authToken)
-            streamEngine.updatePrompterText(
-                if (saved.prompter.sourceMode == PrompterSourceMode.LOCAL) saved.prompter.localText else ""
-            )
+            engines.applyPrompterConfig(saved.prompter)
             applyMixerToEngines()
             refreshFormattedMetadata(forceSend = false)
-            restartPrompterPolling()
         }
 
         observeRouting()
@@ -191,6 +182,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         observeJingles()
         observeMicTelemetry()
         observeTranscription()
+        observePrompterNetwork()
         observeStreamEngine()
         startMusicMeterTicker()
         startMetadataClockTicker()
@@ -199,14 +191,23 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     private fun observeRouting() {
         viewModelScope.launch {
             routingManager.inputDevices.collect { inputs ->
-                val activeInId = routingManager.selectedInputId.value
+                val activeInIds = routingManager.selectedInputIds.value
                 _uiState.update { state ->
-                    val chosen = state.mixer.selectedMicInputId
-                        ?.takeIf { id -> inputs.any { it.id == id } }
-                        ?: activeInId
+                    val validSelected = state.mixer.selectedMicInputIds
+                        .filter { id -> inputs.any { it.id == id } }
+                        .toSet()
+                        .ifEmpty {
+                            activeInIds.filter { id -> inputs.any { it.id == id } }.toSet()
+                        }
+                        .ifEmpty {
+                            inputs.firstOrNull()?.id?.let { setOf(it) } ?: emptySet()
+                        }
                     state.copy(
-                        inputDevices = inputs.map { it.copy(isActive = it.id == chosen) },
-                        mixer = state.mixer.copy(selectedMicInputId = chosen)
+                        inputDevices = inputs.map { it.copy(isActive = validSelected.contains(it.id)) },
+                        mixer = state.mixer.copy(
+                            selectedMicInputId = validSelected.firstOrNull(),
+                            selectedMicInputIds = validSelected
+                        )
                     )
                 }
             }
@@ -334,6 +335,12 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 if (mic.error != null) showBanner(mic.error)
+                if (mic.warning != null && mic.warning != lastMicWarning) {
+                    lastMicWarning = mic.warning
+                    showBanner(mic.warning)
+                } else if (mic.warning == null) {
+                    lastMicWarning = null
+                }
             }
         }
     }
@@ -342,6 +349,14 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             speechEngine.state.collect { tState ->
                 _uiState.update { it.copy(transcription = tState) }
+            }
+        }
+    }
+
+    private fun observePrompterNetwork() {
+        viewModelScope.launch {
+            engines.prompterNetworkState.collect { pState ->
+                _uiState.update { it.copy(prompterNetwork = pState) }
             }
         }
     }
@@ -539,14 +554,62 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectMicInput(deviceId: Int) {
         routingManager.selectInputDevice(deviceId)
+        val nextSet = setOf(deviceId)
         _uiState.update { state ->
             state.copy(
                 inputDevices = state.inputDevices.map { it.copy(isActive = it.id == deviceId) },
-                mixer = state.mixer.copy(selectedMicInputId = deviceId)
+                mixer = state.mixer.copy(
+                    selectedMicInputId = deviceId,
+                    selectedMicInputIds = nextSet
+                )
             )
         }
         val label = _uiState.value.inputDevices.firstOrNull { it.id == deviceId }?.name ?: "Micro mis à jour"
         showBanner("Entrée micro : $label")
+    }
+
+    fun toggleMicInput(deviceId: Int) {
+        val nextSet = routingManager.toggleInputDevice(deviceId)
+        _uiState.update { state ->
+            state.copy(
+                inputDevices = state.inputDevices.map { it.copy(isActive = nextSet.contains(it.id)) },
+                mixer = state.mixer.copy(
+                    selectedMicInputId = nextSet.firstOrNull(),
+                    selectedMicInputIds = nextSet
+                )
+            )
+        }
+        val label = if (nextSet.size > 1) {
+            "${nextSet.size} micros actifs"
+        } else {
+            val singleId = nextSet.firstOrNull()
+            _uiState.value.inputDevices.firstOrNull { it.id == singleId }?.name ?: "Micro mis à jour"
+        }
+        showBanner(label)
+    }
+
+    fun testAudioOutput() {
+        val state = _uiState.value
+        if (!state.settings.phoneOutputEnabled) {
+            showBanner("Activez la sortie du téléphone")
+            return
+        }
+        if (state.isTestingOutput) {
+            routingManager.stopTestTone()
+            _uiState.update { it.copy(isTestingOutput = false) }
+            return
+        }
+        val selectedId = state.selectedOutputDeviceId
+        val selectedItem = state.outputDevices.firstOrNull { it.id == selectedId }
+        val targetId = if (selectedItem != null && !selectedItem.isConnected) {
+            showBanner("Test sur la sortie système (périphérique déconnecté)")
+            null
+        } else {
+            selectedId
+        }
+        routingManager.playTestTone(targetId) { playing ->
+            _uiState.update { it.copy(isTestingOutput = playing) }
+        }
     }
 
     fun setMicVolume(volume: Float) {
@@ -608,6 +671,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         val networkLive = currentState.icecastConnection is ConnectionState.Live ||
             currentState.localServerConnection is ConnectionState.Live
         val nextPhoneLive = if (enabled) currentState.isPhoneBroadcastLive else false
+        engines.phoneBroadcastActive = nextPhoneLive
         val nextOnAir = networkLive || nextPhoneLive
 
         _uiState.update {
@@ -660,6 +724,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         val networkLive = currentState.icecastConnection is ConnectionState.Live ||
             currentState.localServerConnection is ConnectionState.Live
         val nextPhoneLive = if (disabling) false else currentState.isPhoneBroadcastLive
+        engines.phoneBroadcastActive = nextPhoneLive
         _uiState.update {
             it.copy(
                 settings = nextSettings,
@@ -709,6 +774,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         val phoneActive = state.isPhoneBroadcastLive
 
         if (iceActive || localActive || phoneActive) {
+            engines.phoneBroadcastActive = false
             streamEngine.stopIcecast()
             streamEngine.stopLocalServer()
             _uiState.update {
@@ -750,6 +816,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
             streamEngine.startIcecast(state.icecastConfig)
         }
         if (startPhone) {
+            engines.phoneBroadcastActive = true
             _uiState.update { it.copy(isPhoneBroadcastLive = true, isMasterOnAir = true) }
             applyMixerToEngines()
         }
@@ -1319,9 +1386,12 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         val startMicBlock = {
             if (!voiceOver) requestAudioFocus()
             val outInfo = routingManager.getAudioDeviceInfo(_uiState.value.selectedOutputDeviceId)
-            val inInfo = routingManager.getInputDeviceInfo(_uiState.value.mixer.selectedMicInputId)
+            val selectedMicIds = _uiState.value.mixer.selectedMicInputIds.ifEmpty {
+                _uiState.value.mixer.selectedMicInputId?.let { setOf(it) } ?: emptySet()
+            }
+            val inInfos = routingManager.getInputDeviceInfos(selectedMicIds)
             applyMixerToEngines()
-            val started = micEngine.start(preferredOutput = outInfo, preferredInput = inInfo)
+            val started = micEngine.start(preferredOutput = outInfo, preferredInputs = inInfos)
             val nextState = com.example.radio.MicStateTransitions.afterStartAttempt(started)
             if (!started) {
                 if (!voiceOver) abandonAudioFocus()
@@ -1504,14 +1574,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopAllBroadcast() {
-        speechEngine.stop()
-        micEngine.stop()
-        jingleEngine.stopAll()
-        localPcmDecoder.stop()
-        externalStreamRelay.stop()
-        playerEngine.stop()
-        streamEngine.clearJingleBuffer()
-        streamEngine.stopAll()
+        engines.stopAllBroadcast()
         abandonAudioFocus()
         _uiState.update {
             it.copy(
@@ -1558,28 +1621,9 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updatePrompterConfig(config: PrompterConfig) {
-        val prev = _uiState.value.prompter
         _uiState.update { it.copy(prompter = config) }
-        streamEngine.setPrompterSecurity(config.requireAuth, config.authToken)
-        if (config.sourceMode == PrompterSourceMode.LOCAL) {
-            streamEngine.updatePrompterText(config.localText)
-        } else {
-            val combined = _uiState.value.prompterNetwork.messages.joinToString("\n\n") { it.text }
-            streamEngine.updatePrompterText(combined)
-        }
+        engines.applyPrompterConfig(config)
         viewModelScope.launch { repository.savePrompter(config) }
-        if (prev.enabled != config.enabled ||
-            prev.sourceMode != config.sourceMode ||
-            prev.networkUrl != config.networkUrl ||
-            prev.networkPollSeconds != config.networkPollSeconds ||
-            prev.requireAuth != config.requireAuth ||
-            prev.authToken != config.authToken
-        ) {
-            if (prev.networkUrl != config.networkUrl) {
-                lastPolledRawPrompterText = null
-            }
-            restartPrompterPolling()
-        }
     }
 
     fun togglePrompterEnabled(enabled: Boolean) {
@@ -1587,147 +1631,22 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshPrompterFromNetwork(manual: Boolean = false) {
-        val cfg = _uiState.value.prompter
-        val url = cfg.networkUrl.trim()
-        if (url.isBlank()) {
-            if (manual) showBanner("Saisissez une URL réseau pour le prompteur")
-            return
-        }
-        val bearerToken = cfg.authToken.takeIf { cfg.requireAuth && it.isNotBlank() }
-        viewModelScope.launch {
-            _uiState.update {
-                it.copy(prompterNetwork = it.prompterNetwork.copy(isFetching = true, errorMessage = null))
+        engines.refreshPrompterFromNetwork(
+            manual = manual,
+            onManualResult = { message ->
+                viewModelScope.launch { showBanner(message) }
             }
-            val result = PrompterNetworkClient.fetch(url, authToken = bearerToken)
-            result.onSuccess { text ->
-                val cleaned = text.trim()
-                val shouldEnqueue = cleaned.isNotBlank() && (manual || cleaned != lastPolledRawPrompterText)
-                if (shouldEnqueue) {
-                    val time = enqueuePrompterMessage(cleaned, "URL distante")
-                    lastPolledRawPrompterText = cleaned
-                    if (manual && time != null) showBanner("Message ajouté au prompteur ($time)")
-                } else {
-                    val time = formatNowTime()
-                    _uiState.update { cur ->
-                        cur.copy(
-                            prompterNetwork = cur.prompterNetwork.copy(
-                                isFetching = false,
-                                lastSyncedAt = time,
-                                errorMessage = null
-                            )
-                        )
-                    }
-                    if (manual) showBanner("Aucun nouveau texte à ajouter")
-                }
-            }.onFailure { err ->
-                val msg = err.localizedMessage ?: "Échec de récupération du prompteur"
-                _uiState.update { cur ->
-                    cur.copy(
-                        prompterNetwork = cur.prompterNetwork.copy(
-                            isFetching = false,
-                            errorMessage = msg
-                        )
-                    )
-                }
-                if (manual) showBanner(msg)
-            }
-        }
-    }
-
-    private fun enqueuePrompterMessage(rawText: String, sourceLabel: String): String? {
-        val cleaned = rawText.trim()
-        if (cleaned.isEmpty()) return null
-        val time = formatNowTime()
-        val item = PrompterQueueItem(
-            id = prompterMsgId.getAndIncrement(),
-            text = cleaned,
-            receivedAt = time,
-            sourceLabel = sourceLabel
         )
-        var combinedForServer = ""
-        _uiState.update { cur ->
-            val nextMessages = (cur.prompterNetwork.messages + item).takeLast(50)
-            val combined = nextMessages.joinToString("\n\n") { it.text }
-            combinedForServer = combined
-            cur.copy(
-                prompterNetwork = cur.prompterNetwork.copy(
-                    receivedText = combined,
-                    messages = nextMessages,
-                    isFetching = false,
-                    lastSyncedAt = time,
-                    lastSourceLabel = sourceLabel,
-                    errorMessage = null
-                )
-            )
-        }
-        if (_uiState.value.prompter.sourceMode == PrompterSourceMode.NETWORK) {
-            streamEngine.updatePrompterText(combinedForServer)
-        }
-        return time
     }
 
     fun advancePrompterQueue() {
-        var combinedForServer = ""
-        var changed = false
-        _uiState.update { cur ->
-            val current = cur.prompterNetwork.messages
-            if (current.isEmpty()) return@update cur
-            val next = current.drop(1)
-            val combined = next.joinToString("\n\n") { it.text }
-            combinedForServer = combined
-            changed = true
-            cur.copy(
-                prompterNetwork = cur.prompterNetwork.copy(
-                    receivedText = combined,
-                    messages = next
-                )
-            )
-        }
-        if (changed && _uiState.value.prompter.sourceMode == PrompterSourceMode.NETWORK) {
-            streamEngine.updatePrompterText(combinedForServer)
-        }
+        engines.advancePrompterQueue()
     }
 
     fun clearPrompterQueue() {
-        lastPolledRawPrompterText = null
-        _uiState.update { cur ->
-            cur.copy(
-                prompterNetwork = cur.prompterNetwork.copy(
-                    receivedText = "",
-                    messages = emptyList(),
-                    errorMessage = null
-                )
-            )
-        }
-        if (_uiState.value.prompter.sourceMode == PrompterSourceMode.NETWORK) {
-            streamEngine.updatePrompterText("")
-        }
+        engines.clearPrompterQueue()
         showBanner("File du prompteur vidée")
     }
-
-    private fun restartPrompterPolling() {
-        prompterPollJob?.cancel()
-        val cfg = _uiState.value.prompter
-        if (!cfg.enabled || cfg.sourceMode != PrompterSourceMode.NETWORK) return
-        val url = cfg.networkUrl.trim()
-        if (url.isBlank()) return
-
-        prompterPollJob = viewModelScope.launch {
-            refreshPrompterFromNetwork(manual = false)
-            val interval = cfg.networkPollSeconds
-            if (interval > 0) {
-                while (true) {
-                    delay(interval * 1000L)
-                    val cur = _uiState.value.prompter
-                    if (!cur.enabled || cur.sourceMode != PrompterSourceMode.NETWORK || cur.networkUrl.isBlank()) break
-                    refreshPrompterFromNetwork(manual = false)
-                }
-            }
-        }
-    }
-
-    private fun formatNowTime(): String =
-        SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
 
     fun dismissBanner() {
         bannerJob?.cancel()
@@ -1809,15 +1728,15 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         musicEnergyJob?.cancel()
         metadataClockJob?.cancel()
-        prompterPollJob?.cancel()
         bannerJob?.cancel()
-        speechEngine.release()
-        // Do NOT stop live engines here: RadioBroadcastService owns their lifecycle while on air.
+        routingManager.stopTestTone()
+        // Do NOT stop live engines, speech transcription, or prompter polling here:
+        // RadioBroadcastService / BroadcastEngines own their lifecycle while active or in background.
         engines.onExternalRelayMetadata = null
         engines.onExternalRelayError = null
         engines.onLocalTrackCompleted = null
         engines.onPlaybackError = null
-        engines.onPrompterTextReceived = null
+        engines.onPrompterMessageEnqueued = null
         RadioBroadcastService.onStopRequested = null
         super.onCleared()
     }

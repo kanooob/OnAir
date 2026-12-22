@@ -25,14 +25,18 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Headphones
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Radio
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Speaker
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -111,7 +115,7 @@ fun SettingsIdentityContent(
 
     SettingsCard(
         title = "Identité de la station",
-        subtitle = "Ces infos sont utilisées automatiquement par le serveur webradio et le Wi-Fi local.",
+        subtitle = "",
         icon = Icons.Filled.Radio,
         accent = BroadcastCyan
     ) {
@@ -158,18 +162,13 @@ fun SettingsIdentityContent(
                 .fillMaxWidth()
                 .testTag("identity_station_desc_input")
         )
-        Text(
-            text = "Synchronisé automatiquement avec Icecast et le serveur Wi-Fi local.",
-            style = MaterialTheme.typography.bodySmall,
-            color = SignalEmerald
-        )
     }
 
     Spacer(modifier = Modifier.height(14.dp))
 
     SettingsCard(
         title = "Métadonnées à envoyer",
-        subtitle = "Modèle du titre transmis en direct aux auditeurs.",
+        subtitle = "",
         icon = Icons.Filled.Subtitles,
         accent = BroadcastCyan
     ) {
@@ -286,6 +285,7 @@ fun SettingsBroadcastContent(
     onOpenLocalStreamBrowser: () -> Unit,
     onSetPhoneOutputEnabled: (Boolean) -> Unit,
     onToggleOutputDevice: (Int) -> Unit,
+    onTestAudioOutput: () -> Unit,
     onRefreshDevices: () -> Unit,
     onOpenBluetoothSettings: () -> Unit,
     onOpenSoundSettings: () -> Unit,
@@ -319,7 +319,7 @@ fun SettingsBroadcastContent(
     // 0. Broadcast targets selection (without launching the radio)
     SettingsCard(
         title = "Où diffuser",
-        subtitle = "Choisissez les sorties utilisées par le bouton du Studio sans lancer le direct.",
+        subtitle = "",
         icon = Icons.Filled.CellTower,
         accent = BroadcastCyan
     ) {
@@ -474,6 +474,36 @@ fun SettingsBroadcastContent(
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
                     ) {
                         Text("Ouvrir dans le navigateur", color = SignalEmerald)
+                    }
+                }
+            }
+            if (state.prompter.enabled && !(state.prompter.requireAuth && state.prompter.authToken.isNotBlank())) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = CueAmber.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, CueAmber.copy(alpha = 0.55f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_prompter_unsecured_warning")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.LockOpen,
+                            contentDescription = null,
+                            tint = CueAmber,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Le prompteur (/prompter) est activé sans mot de passe sur ce Wi-Fi local. Ajoutez un code dans les paramètres du prompteur pour restreindre l'accès.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = CueAmber
+                        )
                     }
                 }
             }
@@ -680,11 +710,7 @@ fun SettingsBroadcastContent(
     // 3. Phone Audio Output (Wired, Bluetooth, Speaker)
     SettingsCard(
         title = "Sortie du téléphone",
-        subtitle = if (s.phoneOutputEnabled) {
-            "Choisissez où écouter le retour audio (filaire, Bluetooth ou haut-parleur)."
-        } else {
-            "Son coupé sur le téléphone — la diffusion réseau continue normalement."
-        },
+        subtitle = "",
         icon = Icons.Filled.Headphones,
         accent = BroadcastCyan,
         trailingAction = {
@@ -704,15 +730,10 @@ fun SettingsBroadcastContent(
             testTag = "phone_output_enabled_switch"
         )
 
-        val hasSelectedDisconnected = s.phoneOutputEnabled &&
-            state.outputDevices.any {
-                !it.isConnected && state.mixer.enabledOutputDeviceIds.contains(it.id)
-            }
-
         if (s.phoneOutputEnabled) {
             if (state.outputDevices.isEmpty()) {
                 Text(
-                    text = "Aucune sortie détectée. Appuyez sur Actualiser ou vérifiez vos réglages audio.",
+                    text = "Aucune sortie détectée",
                     style = MaterialTheme.typography.bodySmall,
                     color = StudioInkMuted
                 )
@@ -724,29 +745,42 @@ fun SettingsBroadcastContent(
                         onClick = { onToggleOutputDevice(device.id) }
                     )
                 }
-                if (hasSelectedDisconnected) {
-                    Text(
-                        text = "Périphérique conservé : le son y sera redirigé automatiquement dès sa reconnexion.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = CueAmber
-                    )
-                }
+            }
+            OutlinedButton(
+                onClick = onTestAudioOutput,
+                border = BorderStroke(
+                    1.dp,
+                    if (state.isTestingOutput) OnAirCrimson else BroadcastCyan.copy(alpha = 0.7f)
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("test_audio_output_button")
+            ) {
+                Icon(
+                    imageVector = if (state.isTestingOutput) Icons.Filled.Stop else Icons.Filled.VolumeUp,
+                    contentDescription = null,
+                    tint = if (state.isTestingOutput) OnAirCrimson else BroadcastCyan,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (state.isTestingOutput) "Arrêter le test" else "Tester la sortie",
+                    color = if (state.isTestingOutput) OnAirCrimson else BroadcastCyan,
+                    style = MaterialTheme.typography.labelLarge
+                )
             }
         } else {
             val rememberedName = state.outputDevices.firstOrNull { it.isActive }?.name
                 ?: state.savedOutputDevice?.name
             if (rememberedName != null) {
                 Text(
-                    text = "Périphérique mémorisé : $rememberedName",
+                    text = rememberedName,
                     style = MaterialTheme.typography.bodySmall,
                     color = BroadcastCyan
                 )
             }
-            Text(
-                text = "Vous pouvez couper le son local pour diffuser uniquement vers vos auditeurs.",
-                style = MaterialTheme.typography.bodySmall,
-                color = StudioInkSubtle
-            )
         }
 
         HorizontalDivider(color = StudioHairlineSoft)
@@ -782,7 +816,7 @@ fun SettingsBroadcastContent(
 @Composable
 fun SettingsMicrophoneContent(
     state: RadioUiState,
-    onSelectMicInput: (Int) -> Unit,
+    onToggleMicInput: (Int) -> Unit,
     onRefreshDevices: () -> Unit,
     onUpdateSettings: (RadioSettings) -> Unit,
     onRequestMicPermission: () -> Unit
@@ -806,7 +840,6 @@ fun SettingsMicrophoneContent(
                 Icon(Icons.Filled.Mic, contentDescription = null, tint = CueAmber, modifier = Modifier.size(22.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Autorisation micro requise", style = MaterialTheme.typography.titleSmall, color = StudioInk)
-                    Text("Activez l'accès pour diffuser votre voix.", style = MaterialTheme.typography.bodySmall, color = StudioInkMuted)
                 }
                 Button(
                     onClick = onRequestMicPermission,
@@ -820,8 +853,8 @@ fun SettingsMicrophoneContent(
     }
 
     SettingsCard(
-        title = "Entrée micro",
-        subtitle = "Sélectionnez le microphone utilisé pour la prise de parole.",
+        title = "Entrées micro",
+        subtitle = "",
         icon = Icons.Filled.Mic,
         accent = OnAirCrimson,
         trailingAction = {
@@ -834,11 +867,14 @@ fun SettingsMicrophoneContent(
             }
         }
     ) {
+        val selectedMicIds = state.mixer.selectedMicInputIds.ifEmpty {
+            state.mixer.selectedMicInputId?.let { setOf(it) } ?: emptySet()
+        }
         MicInputDropdownField(
-            label = "Microphone actif",
+            label = "Microphones actifs",
             inputDevices = state.inputDevices,
-            selectedMicId = state.mixer.selectedMicInputId,
-            onSelectMic = onSelectMicInput
+            selectedMicIds = selectedMicIds,
+            onToggleMic = onToggleMicInput
         )
         ToggleSettingRow(
             title = "Retour micro casque",
@@ -846,17 +882,48 @@ fun SettingsMicrophoneContent(
             onCheckedChange = { onUpdateSettings(s.copy(micMonitorEnabled = it)) }
         )
         ToggleSettingRow(
-            title = "Transcription en direct (moteur Android)",
+            title = "Transcription en direct",
             checked = s.liveTranscriptionEnabled,
             onCheckedChange = { onUpdateSettings(s.copy(liveTranscriptionEnabled = it)) }
         )
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = if (state.transcription.isUsingOnDevice) SignalEmerald.copy(alpha = 0.12f) else CueAmber.copy(alpha = 0.12f),
+            border = BorderStroke(
+                1.dp,
+                if (state.transcription.isUsingOnDevice) SignalEmerald.copy(alpha = 0.4f) else CueAmber.copy(alpha = 0.4f)
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("settings_transcription_engine_label")
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (!state.transcription.isUsingOnDevice) {
+                    Icon(
+                        imageVector = Icons.Filled.Warning,
+                        contentDescription = null,
+                        tint = CueAmber,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+                Text(
+                    text = state.transcription.engineLabel,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (state.transcription.isUsingOnDevice) SignalEmerald else CueAmber
+                )
+            }
+        }
     }
 
     Spacer(modifier = Modifier.height(14.dp))
 
     SettingsCard(
         title = "Voice-Over & transitions",
-        subtitle = "Réglages de baisse musicale et d'enchaînement autour de votre voix.",
+        subtitle = "",
         icon = Icons.Filled.Mic,
         accent = BroadcastCyan
     ) {
@@ -1047,7 +1114,9 @@ internal fun SettingsCard(
                 Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(20.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(title, style = MaterialTheme.typography.titleMedium, color = StudioInk)
-                    Text(subtitle, style = MaterialTheme.typography.bodySmall, color = StudioInkMuted)
+                    if (subtitle.isNotBlank()) {
+                        Text(subtitle, style = MaterialTheme.typography.bodySmall, color = StudioInkMuted)
+                    }
                 }
                 trailingAction?.invoke()
             }

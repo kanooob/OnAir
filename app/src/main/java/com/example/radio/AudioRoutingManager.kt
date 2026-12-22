@@ -2,9 +2,12 @@ package com.example.radio
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTrack
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -13,9 +16,17 @@ import com.example.model.InputDeviceItem
 import com.example.model.OutputDeviceItem
 import com.example.model.SavedOutputDevice
 import com.example.model.outputDeviceStableKey
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlin.math.PI
+import kotlin.math.sin
 
 data class ResolvedOutputs(
     val devices: List<OutputDeviceItem>,
@@ -110,11 +121,16 @@ class AudioRoutingManager(private val context: Context) {
     private val _selectedInputId = MutableStateFlow<Int?>(null)
     val selectedInputId: StateFlow<Int?> = _selectedInputId.asStateFlow()
 
+    private val _selectedInputIds = MutableStateFlow<Set<Int>>(emptySet())
+    val selectedInputIds: StateFlow<Set<Int>> = _selectedInputIds.asStateFlow()
+
     private val _devices = MutableStateFlow<List<OutputDeviceItem>>(emptyList())
     val devices: StateFlow<List<OutputDeviceItem>> = _devices.asStateFlow()
 
     private val _selectedDeviceId = MutableStateFlow<Int?>(null)
     val selectedDeviceId: StateFlow<Int?> = _selectedDeviceId.asStateFlow()
+
+    private val testTonePlayer = OutputTestTonePlayer()
 
     private var preferredOutput: SavedOutputDevice? = null
     private var lastRoutedConnectedId: Int? = null
@@ -166,7 +182,7 @@ class AudioRoutingManager(private val context: Context) {
             }
         }
 
-        val currentSelected = _selectedInputId.value
+        val currentSelectedSet = _selectedInputIds.value
         val mapped = filtered.distinctBy { "${it.type}_${it.productName}" }.map { info ->
             val isBt = info.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
                 (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && info.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
@@ -208,7 +224,7 @@ class AudioRoutingManager(private val context: Context) {
                 isBluetooth = isBt,
                 isWired = isWired,
                 isUsb = isUsb,
-                isActive = info.id == currentSelected
+                isActive = currentSelectedSet.contains(info.id)
             )
         }.sortedWith(
             compareByDescending<InputDeviceItem> { it.isUsb }
@@ -217,14 +233,14 @@ class AudioRoutingManager(private val context: Context) {
                 .thenByDescending { it.isBuiltIn }
         )
 
-        val fallbackSelected = when {
-            currentSelected != null && mapped.any { it.id == currentSelected } -> currentSelected
-            mapped.isNotEmpty() -> mapped.first().id
-            else -> null
-        }
+        val validSelectedSet = currentSelectedSet
+            .filter { id -> mapped.any { it.id == id } }
+            .toSet()
+            .ifEmpty { mapped.firstOrNull()?.let { setOf(it.id) } ?: emptySet() }
 
-        _selectedInputId.value = fallbackSelected
-        _inputDevices.value = mapped.map { it.copy(isActive = it.id == fallbackSelected) }
+        _selectedInputIds.value = validSelectedSet
+        _selectedInputId.value = validSelectedSet.firstOrNull()
+        _inputDevices.value = mapped.map { it.copy(isActive = validSelectedSet.contains(it.id)) }
     }
 
     private fun refreshOutputs() {
@@ -326,9 +342,39 @@ class AudioRoutingManager(private val context: Context) {
     }
 
     fun selectInputDevice(deviceId: Int): AudioDeviceInfo? {
+        val nextSet = setOf(deviceId)
+        _selectedInputIds.value = nextSet
         _selectedInputId.value = deviceId
         _inputDevices.value = _inputDevices.value.map { it.copy(isActive = it.id == deviceId) }
         return getInputDeviceInfo(deviceId)
+    }
+
+    fun toggleInputDevice(deviceId: Int): Set<Int> {
+        val current = _selectedInputIds.value
+        val next = if (current.contains(deviceId)) {
+            if (current.size > 1) current - deviceId else current
+        } else {
+            current + deviceId
+        }
+        _selectedInputIds.value = next
+        _selectedInputId.value = next.firstOrNull()
+        _inputDevices.value = _inputDevices.value.map { it.copy(isActive = next.contains(it.id)) }
+        return next
+    }
+
+    fun getInputDeviceInfos(deviceIds: Set<Int>): List<AudioDeviceInfo> {
+        if (deviceIds.isEmpty()) return emptyList()
+        val raw = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+        return deviceIds.mapNotNull { id -> raw.firstOrNull { it.id == id } }
+    }
+
+    fun playTestTone(deviceId: Int?, onStateChange: (Boolean) -> Unit) {
+        val info = getAudioDeviceInfo(deviceId)
+        testTonePlayer.play(preferredDevice = info, onStateChange = onStateChange)
+    }
+
+    fun stopTestTone() {
+        testTonePlayer.stop()
     }
 
     fun selectDevice(deviceId: Int): AudioDeviceInfo? {
@@ -394,5 +440,103 @@ class AudioRoutingManager(private val context: Context) {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         runCatching { context.startActivity(intent) }
+    }
+}
+
+class OutputTestTonePlayer {
+    private val sampleRate = 44100
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var job: Job? = null
+    @Volatile
+    private var activeTrack: AudioTrack? = null
+
+    fun play(preferredDevice: AudioDeviceInfo?, onStateChange: (Boolean) -> Unit) {
+        stop()
+        onStateChange(true)
+        job = scope.launch {
+            var track: AudioTrack? = null
+            try {
+                val pcm = buildTestChimePcm(sampleRate)
+                val minBuf = AudioTrack.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                ).coerceAtLeast(4096)
+                val built = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(minBuf.coerceAtLeast(pcm.size * 2))
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .build()
+                track = built
+                activeTrack = built
+                preferredDevice?.let { runCatching { built.preferredDevice = it } }
+                built.write(pcm, 0, pcm.size)
+                built.play()
+
+                val durationMs = (pcm.size * 1000L) / sampleRate + 120L
+                val endAt = System.currentTimeMillis() + durationMs
+                while (isActive && System.currentTimeMillis() < endAt) {
+                    Thread.sleep(40L)
+                }
+            } catch (_: Exception) {
+            } finally {
+                runCatching {
+                    track?.stop()
+                    track?.release()
+                }
+                if (activeTrack === track) activeTrack = null
+                onStateChange(false)
+            }
+        }
+    }
+
+    fun stop() {
+        job?.cancel()
+        job = null
+        runCatching {
+            activeTrack?.stop()
+            activeTrack?.release()
+        }
+        activeTrack = null
+    }
+
+    companion object {
+        fun buildTestChimePcm(sampleRate: Int = 44100): ShortArray {
+            val notes = doubleArrayOf(523.25, 659.25, 783.99)
+            val noteSamples = (sampleRate * 0.28).toInt()
+            val tailSamples = (sampleRate * 0.22).toInt()
+            val total = noteSamples * notes.size + tailSamples
+            val out = ShortArray(total)
+            for (n in notes.indices) {
+                val freq = notes[n]
+                val start = n * noteSamples
+                val len = if (n == notes.lastIndex) noteSamples + tailSamples else noteSamples
+                for (i in 0 until len) {
+                    val t = i.toDouble() / sampleRate
+                    val attack = (i.toDouble() / (sampleRate * 0.015)).coerceAtMost(1.0)
+                    val decay = ((len - i).toDouble() / (len * 0.85)).coerceIn(0.0, 1.0)
+                    val env = attack * decay * decay
+                    val wave = 0.78 * sin(2.0 * PI * freq * t) + 0.22 * sin(4.0 * PI * freq * t)
+                    val idx = start + i
+                    if (idx < total) {
+                        val s = (wave * env * 12000.0).toInt()
+                        out[idx] = s.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                    }
+                }
+            }
+            return out
+        }
     }
 }

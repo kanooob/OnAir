@@ -9,6 +9,7 @@ import android.media.MediaDataSource
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.util.Log
+import fr.galaxie.radio.BuildConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -214,7 +215,7 @@ class ExternalStreamPcmRelay(
                 instanceFollowRedirects = false
                 connectTimeout = 10_000
                 readTimeout = 15_000
-                setRequestProperty("User-Agent", "OnAir/1.4.0")
+                setRequestProperty("User-Agent", "OnAir/${BuildConfig.VERSION_NAME}")
                 setRequestProperty("Icy-MetaData", "1")
                 setRequestProperty("Accept", "*/*")
             }

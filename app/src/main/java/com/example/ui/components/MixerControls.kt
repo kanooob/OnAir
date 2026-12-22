@@ -73,29 +73,39 @@ import com.example.ui.theme.StudioRack
 import com.example.ui.theme.StudioRackElevated
 import kotlin.math.roundToInt
 
-/**
- * Dropdown selector for the physical microphone input (single choice).
- */
 @Composable
 fun MicInputDropdownField(
     label: String,
     inputDevices: List<InputDeviceItem>,
-    selectedMicId: Int?,
-    onSelectMic: (Int) -> Unit,
+    selectedMicIds: Set<Int>,
+    onToggleMic: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var expanded by remember { mutableStateOf(false) }
-    val selected = inputDevices.firstOrNull { it.id == selectedMicId } ?: inputDevices.firstOrNull()
+    val selectedList = inputDevices.filter { selectedMicIds.contains(it.id) }
+        .ifEmpty { inputDevices.firstOrNull()?.let { listOf(it) }.orEmpty() }
+    val effectiveIds = selectedList.map { it.id }.toSet()
+    val firstSelected = selectedList.firstOrNull()
+    val summary = when {
+        selectedList.isEmpty() -> "Micro du téléphone"
+        selectedList.size == 1 -> selectedList.first().name
+        else -> "${selectedList.size} micros"
+    }
+    val hint = when {
+        selectedList.size > 1 -> selectedList.joinToString(" + ") { it.name }
+        else -> firstSelected?.categoryLabel.orEmpty()
+    }
 
     Box(modifier = modifier.fillMaxWidth()) {
         DropdownSelectorSurface(
             label = label,
-            value = selected?.name ?: "Micro du téléphone",
-            hint = selected?.categoryLabel ?: "Auto",
+            value = summary,
+            hint = hint,
             icon = when {
-                selected?.isBluetooth == true -> Icons.Filled.BluetoothAudio
-                selected?.isUsb == true -> Icons.Filled.Usb
-                selected?.isWired == true -> Icons.Filled.Headphones
+                selectedList.size > 1 -> Icons.Filled.Mic
+                firstSelected?.isBluetooth == true -> Icons.Filled.BluetoothAudio
+                firstSelected?.isUsb == true -> Icons.Filled.Usb
+                firstSelected?.isWired == true -> Icons.Filled.Headphones
                 else -> Icons.Filled.Mic
             },
             accent = OnAirCrimson,
@@ -113,19 +123,28 @@ fun MicInputDropdownField(
         ) {
             if (inputDevices.isEmpty()) {
                 DropdownMenuItem(
-                    text = { Text("Aucun micro externe détecté", color = StudioInkMuted) },
+                    text = { Text("Aucun micro détecté", color = StudioInkMuted) },
                     onClick = { expanded = false }
                 )
             } else {
                 inputDevices.forEach { dev ->
-                    val isSelected = dev.id == selected?.id
+                    val isSelected = effectiveIds.contains(dev.id)
                     DropdownMenuItem(
                         text = {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
+                                Checkbox(
+                                    checked = isSelected,
+                                    onCheckedChange = null,
+                                    colors = CheckboxDefaults.colors(
+                                        checkedColor = OnAirCrimson,
+                                        checkmarkColor = StudioInk,
+                                        uncheckedColor = StudioInkSubtle
+                                    )
+                                )
                                 Icon(
                                     imageVector = when {
                                         dev.isBluetooth -> Icons.Filled.BluetoothAudio
@@ -141,15 +160,9 @@ fun MicInputDropdownField(
                                     Text(dev.name, color = StudioInk, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Text(dev.categoryLabel, color = StudioInkSubtle, style = MaterialTheme.typography.bodySmall)
                                 }
-                                if (isSelected) {
-                                    Icon(Icons.Filled.Check, contentDescription = "Sélectionné", tint = OnAirCrimson, modifier = Modifier.size(18.dp))
-                                }
                             }
                         },
-                        onClick = {
-                            onSelectMic(dev.id)
-                            expanded = false
-                        }
+                        onClick = { onToggleMic(dev.id) }
                     )
                 }
             }
@@ -157,9 +170,6 @@ fun MicInputDropdownField(
     }
 }
 
-/**
- * Single-choice dropdown for the active music source (only one source plays at a time).
- */
 @Composable
 fun MusicSourcesDropdownField(
     label: String,
@@ -170,13 +180,12 @@ fun MusicSourcesDropdownField(
 ) {
     var expanded by remember { mutableStateOf(false) }
     val summary = activeSource.label
-    val hint = "Audio décodé et diffusé en direct"
 
     Box(modifier = modifier.fillMaxWidth()) {
         DropdownSelectorSurface(
             label = label,
             value = summary,
-            hint = hint,
+            hint = "",
             icon = when (activeSource) {
                 AudioSourceType.LOCAL_FILES -> Icons.Filled.LibraryMusic
                 AudioSourceType.EXTERNAL_STREAM -> Icons.Filled.Podcasts
@@ -194,12 +203,6 @@ fun MusicSourcesDropdownField(
                 .background(StudioRackElevated)
                 .width(320.dp)
         ) {
-            Text(
-                text = "1 seule source audio active à la fois",
-                style = MaterialTheme.typography.bodySmall,
-                color = StudioInkSubtle,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-            )
             AudioSourceType.entries.forEach { source ->
                 val selected = source == activeSource
                 DropdownMenuItem(
@@ -218,16 +221,12 @@ fun MusicSourcesDropdownField(
                                 tint = if (selected) BroadcastCyan else StudioInkMuted,
                                 modifier = Modifier.size(18.dp)
                             )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(source.label, color = StudioInk, style = MaterialTheme.typography.bodyMedium)
-                                Text(
-                                    source.description,
-                                    color = StudioInkSubtle,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
+                            Text(
+                                source.label,
+                                color = StudioInk,
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.weight(1f)
+                            )
                             if (selected) {
                                 Icon(Icons.Filled.Check, contentDescription = "Active", tint = BroadcastCyan, modifier = Modifier.size(18.dp))
                             }
@@ -275,13 +274,8 @@ fun BroadcastOutputsDropdownField(
         else -> selectedNames.joinToString(" + ")
     }
     val hint = when {
-        selectedDevice != null && !selectedDevice.isConnected ->
-            "Périphérique mémorisé · Déconnecté (repris à la reconnexion)"
-        selectedDevice != null && (mixer.webRadioOutputEnabled || mixer.localWifiOutputEnabled) ->
-            "Écoute locale : ${selectedDevice.name} · Diffusion réseau active"
-        selectedDevice != null -> "Écoute locale uniquement (1 appareil à la fois)"
-        selectedNames.isNotEmpty() -> "Diffusion réseau active (écoute locale coupée)"
-        else -> "Enceinte, Bluetooth, Webradio…"
+        selectedDevice != null && !selectedDevice.isConnected -> "Déconnecté"
+        else -> ""
     }
 
     Box(modifier = modifier.fillMaxWidth()) {
@@ -304,7 +298,7 @@ fun BroadcastOutputsDropdownField(
                 .width(320.dp)
         ) {
             Text(
-                text = "Écoute locale (1 seul appareil à la fois)",
+                text = "Écoute locale",
                 style = MaterialTheme.typography.bodySmall,
                 color = StudioInkSubtle,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
@@ -387,10 +381,12 @@ fun BroadcastOutputsDropdownField(
                             )
                         )
                         Icon(Icons.Filled.CellTower, contentDescription = null, tint = if (mixer.webRadioOutputEnabled) OnAirCrimson else StudioInkMuted, modifier = Modifier.size(18.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Webradio en ligne (Icecast)", color = StudioInk, style = MaterialTheme.typography.bodyMedium)
-                            Text("Diffuse sur votre serveur public", color = StudioInkSubtle, style = MaterialTheme.typography.bodySmall)
-                        }
+                        Text(
+                            "Webradio (Icecast)",
+                            color = StudioInk,
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f)
+                        )
                     }
                 },
                 onClick = onToggleWebRadio
@@ -413,10 +409,12 @@ fun BroadcastOutputsDropdownField(
                             )
                         )
                         Icon(Icons.Filled.Wifi, contentDescription = null, tint = if (mixer.localWifiOutputEnabled) SignalEmerald else StudioInkMuted, modifier = Modifier.size(18.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Serveur Wi-Fi local", color = StudioInk, style = MaterialTheme.typography.bodyMedium)
-                            Text("Écoutable sur le même réseau", color = StudioInkSubtle, style = MaterialTheme.typography.bodySmall)
-                        }
+                        Text(
+                            "Serveur Wi-Fi local",
+                            color = StudioInk,
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f)
+                        )
                     }
                 },
                 onClick = onToggleLocalWifi

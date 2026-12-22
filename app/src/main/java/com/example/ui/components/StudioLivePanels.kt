@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Done
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -39,6 +40,7 @@ import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -137,18 +139,12 @@ fun LiveTranscriptionCard(
                     tint = StudioInkSubtle,
                     modifier = Modifier.size(20.dp)
                 )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Transcription désactivée",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = StudioInkMuted
-                    )
-                    Text(
-                        text = "Moteur vocal natif Android",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = StudioInkSubtle
-                    )
-                }
+                Text(
+                    text = "Transcription désactivée",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = StudioInkMuted,
+                    modifier = Modifier.weight(1f)
+                )
                 Switch(
                     checked = false,
                     onCheckedChange = onToggleEnabled,
@@ -226,11 +222,7 @@ fun LiveTranscriptionCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = if (transcription.isUsingOnDevice) {
-                            "Android local · ${transcription.statusMessage}"
-                        } else {
-                            "Moteur Android · ${transcription.statusMessage}"
-                        },
+                        text = transcription.statusMessage,
                         style = MaterialTheme.typography.bodySmall,
                         color = StudioInkMuted,
                         maxLines = 1,
@@ -249,18 +241,45 @@ fun LiveTranscriptionCard(
                 )
             }
 
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = if (transcription.isUsingOnDevice) SignalEmerald.copy(alpha = 0.12f) else CueAmber.copy(alpha = 0.12f),
+                border = BorderStroke(
+                    1.dp,
+                    if (transcription.isUsingOnDevice) SignalEmerald.copy(alpha = 0.45f) else CueAmber.copy(alpha = 0.45f)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("transcription_engine_label")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (!transcription.isUsingOnDevice) {
+                        Icon(
+                            imageVector = Icons.Filled.Warning,
+                            contentDescription = null,
+                            tint = CueAmber,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                    Text(
+                        text = transcription.engineLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (transcription.isUsingOnDevice) SignalEmerald else CueAmber
+                    )
+                }
+            }
+
             if (hasContent) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "Dernière phrase en haut",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = StudioInkSubtle,
-                        modifier = Modifier.weight(1f)
-                    )
+                    Spacer(modifier = Modifier.weight(1f))
                     IconButton(
                         onClick = {
                             val combined = buildList {
@@ -352,7 +371,7 @@ fun LiveTranscriptionCard(
                 ) {
                     if (!hasContent) {
                         Text(
-                            text = "Parlez dans le micro… vos phrases s'afficheront ici avec la plus récente en haut.",
+                            text = "En attente de parole…",
                             style = MaterialTheme.typography.bodySmall,
                             fontStyle = FontStyle.Italic,
                             color = StudioInkSubtle
@@ -428,6 +447,7 @@ fun StudioPrompterCard(
     onAdvanceQueue: () -> Unit,
     onClearQueue: () -> Unit,
     localPushEndpoint: String?,
+    isLocalServerLive: Boolean = !localPushEndpoint.isNullOrBlank(),
     modifier: Modifier = Modifier
 ) {
     if (!config.enabled) {
@@ -459,7 +479,7 @@ fun StudioPrompterCard(
                         color = StudioInk
                     )
                     Text(
-                        text = "Facultatif · ${config.sourceMode.label}",
+                        text = config.sourceMode.label,
                         style = MaterialTheme.typography.bodySmall,
                         color = StudioInkMuted
                     )
@@ -762,6 +782,48 @@ fun StudioPrompterCard(
                 }
             }
 
+            if (isLocalServerLive && !isSecured) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = CueAmber.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, CueAmber.copy(alpha = 0.55f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("prompter_unsecured_warning")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.LockOpen,
+                            contentDescription = null,
+                            tint = CueAmber,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Prompteur ouvert sans mot de passe sur le Wi-Fi local",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = CueAmber,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedButton(
+                            onClick = onOpenSettings,
+                            border = BorderStroke(1.dp, CueAmber.copy(alpha = 0.7f)),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("prompter_secure_action_button")
+                        ) {
+                            Text("Sécuriser", color = CueAmber, style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+            }
+
             if (config.sourceMode == PrompterSourceMode.NETWORK && networkState.errorMessage != null) {
                 Text(
                     text = networkState.errorMessage,
@@ -808,11 +870,11 @@ fun StudioPrompterCard(
                 ) {
                     if (displayedText.isBlank()) {
                         val emptyHint = if (config.sourceMode == PrompterSourceMode.LOCAL) {
-                            "Aucun texte préparé. Appuyez sur l'icône réglages pour écrire ou coller votre texte."
+                            "Aucun texte"
                         } else if (!localPushEndpoint.isNullOrBlank()) {
-                            "En attente d'un texte réseau.\nConfigurez une URL HTTPS/HTTP ou envoyez un POST vers :\n$localPushEndpoint"
+                            "En attente\n$localPushEndpoint"
                         } else {
-                            "En attente d'un texte réseau.\nAppuyez sur l'icône réglages pour définir l'URL distante ou démarrez le serveur Wi-Fi local."
+                            "En attente"
                         }
                         Text(
                             text = emptyHint,

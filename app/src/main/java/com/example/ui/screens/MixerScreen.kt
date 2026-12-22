@@ -52,7 +52,7 @@ import com.example.ui.theme.StudioRackElevated
 @Composable
 fun MixerScreen(
     state: RadioUiState,
-    onSelectMicInput: (Int) -> Unit,
+    onToggleMicInput: (Int) -> Unit,
     onMicVolumeChange: (Float) -> Unit,
     onToggleMicMute: () -> Unit,
     onToggleMusicSource: (AudioSourceType) -> Unit,
@@ -82,19 +82,12 @@ fun MixerScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Mixeur",
-                        style = MaterialTheme.typography.headlineMedium,
-                        color = StudioInk
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = "Réglez vos niveaux micro, musique, jingles et le volume général.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = StudioInkMuted
-                    )
-                }
+                Text(
+                    text = "Mixeur",
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = StudioInk,
+                    modifier = Modifier.weight(1f)
+                )
                 IconButton(
                     onClick = onRefreshDevices,
                     modifier = Modifier.testTag("mixer_refresh_devices_button")
@@ -120,16 +113,31 @@ fun MixerScreen(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    val selectedMicIds = mixer.selectedMicInputIds.ifEmpty {
+                        mixer.selectedMicInputId?.let { setOf(it) } ?: emptySet()
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "1. Entrée micro",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = StudioInk
-                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "1. Entrée micro",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = StudioInk
+                            )
+                            if (selectedMicIds.size > 1) {
+                                Text(
+                                    text = "${selectedMicIds.size} actifs",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = OnAirCrimsonGlow
+                                )
+                            }
+                        }
                         OnAirBadge(
                             label = if (mixer.micMuted) "MUET" else "PRÊT",
                             activeColor = if (mixer.micMuted) StudioInkMuted else OnAirCrimsonGlow,
@@ -139,10 +147,10 @@ fun MixerScreen(
                     }
 
                     MicInputDropdownField(
-                        label = "Microphone actif",
+                        label = "Microphones actifs",
                         inputDevices = state.inputDevices,
-                        selectedMicId = mixer.selectedMicInputId,
-                        onSelectMic = onSelectMicInput
+                        selectedMicIds = selectedMicIds,
+                        onToggleMic = onToggleMicInput
                     )
 
                     MixerVolumeFaderRow(
@@ -177,25 +185,14 @@ fun MixerScreen(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "2. Musique & jingles",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = StudioInk
-                        )
-                        Text(
-                            text = "1 source active",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = BroadcastCyan
-                        )
-                    }
+                    Text(
+                        text = "2. Musique & jingles",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = StudioInk
+                    )
 
                     MusicSourcesDropdownField(
-                        label = "Source active (1 à la fois)",
+                        label = "Source audio",
                         enabledSources = mixer.enabledMusicSources,
                         activeSource = state.activeSource,
                         onToggleSource = onToggleMusicSource

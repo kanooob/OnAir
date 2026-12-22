@@ -92,9 +92,10 @@ fun SettingsScreen(
     onUpdateLocalServerConfig: (LocalServerConfig) -> Unit,
     onToggleLocalServer: () -> Unit,
     onOpenLocalStreamBrowser: () -> Unit,
-    onSelectMicInput: (Int) -> Unit,
+    onToggleMicInput: (Int) -> Unit,
     onSetPhoneOutputEnabled: (Boolean) -> Unit,
     onToggleOutputDevice: (Int) -> Unit,
+    onTestAudioOutput: () -> Unit,
     onRefreshDevices: () -> Unit,
     onOpenBluetoothSettings: () -> Unit,
     onOpenSoundSettings: () -> Unit,
@@ -127,7 +128,7 @@ fun SettingsScreen(
 
             SettingsSection.IDENTITY -> SettingsSubPageContainer(
                 title = section.title,
-                subtitle = "Nom, genre, description et métadonnées envoyées.",
+                subtitle = "",
                 onBack = { onSelectSection(SettingsSection.HOME) }
             ) {
                 SettingsIdentityContent(
@@ -140,7 +141,7 @@ fun SettingsScreen(
 
             SettingsSection.BROADCAST -> SettingsSubPageContainer(
                 title = section.title,
-                subtitle = "Réseau local, serveur webradio et sortie du téléphone.",
+                subtitle = "",
                 onBack = { onSelectSection(SettingsSection.HOME) }
             ) {
                 SettingsBroadcastContent(
@@ -154,6 +155,7 @@ fun SettingsScreen(
                     onOpenLocalStreamBrowser = onOpenLocalStreamBrowser,
                     onSetPhoneOutputEnabled = onSetPhoneOutputEnabled,
                     onToggleOutputDevice = onToggleOutputDevice,
+                    onTestAudioOutput = onTestAudioOutput,
                     onRefreshDevices = onRefreshDevices,
                     onOpenBluetoothSettings = onOpenBluetoothSettings,
                     onOpenSoundSettings = onOpenSoundSettings,
@@ -163,12 +165,12 @@ fun SettingsScreen(
 
             SettingsSection.MICROPHONE -> SettingsSubPageContainer(
                 title = section.title,
-                subtitle = "Entrée micro, Voice-Over et comportement en direct.",
+                subtitle = "",
                 onBack = { onSelectSection(SettingsSection.HOME) }
             ) {
                 SettingsMicrophoneContent(
                     state = state,
-                    onSelectMicInput = onSelectMicInput,
+                    onToggleMicInput = onToggleMicInput,
                     onRefreshDevices = onRefreshDevices,
                     onUpdateSettings = onUpdateSettings,
                     onRequestMicPermission = onRequestMicPermission
@@ -189,7 +191,7 @@ private fun SettingsHomeMenu(
     val semVer = state.semVerInfo
     val parts = semVer.versionName.split(".")
     val major = parts.getOrNull(0) ?: "1"
-    val minor = parts.getOrNull(1) ?: "6"
+    val minor = parts.getOrNull(1) ?: "7"
     val patch = parts.getOrNull(2) ?: "0"
 
     val localLive = state.localServerConnection is ConnectionState.Live
@@ -205,9 +207,15 @@ private fun SettingsHomeMenu(
         state.savedOutputDevice != null -> "${state.savedOutputDevice.name} (déconnecté)"
         else -> "Sortie auto"
     }
-    val activeMicName = state.inputDevices
-        .firstOrNull { it.id == state.mixer.selectedMicInputId }
-        ?.name ?: "Micro par défaut"
+    val selectedMicIds = state.mixer.selectedMicInputIds.ifEmpty {
+        state.mixer.selectedMicInputId?.let { setOf(it) } ?: emptySet()
+    }
+    val selectedMics = state.inputDevices.filter { selectedMicIds.contains(it.id) }
+    val activeMicName = when {
+        selectedMics.size > 1 -> "${selectedMics.size} micros actifs"
+        selectedMics.size == 1 -> selectedMics.first().name
+        else -> "Micro par défaut"
+    }
 
     val identitySummary = buildString {
         append(state.icecastConfig.stationName.ifBlank { "OnAir" })
@@ -242,15 +250,7 @@ private fun SettingsHomeMenu(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            Column {
-                Text("Réglages", style = MaterialTheme.typography.headlineMedium, color = StudioInk)
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    "Choisissez une catégorie pour configurer votre station.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = StudioInkMuted
-                )
-            }
+            Text("Réglages", style = MaterialTheme.typography.headlineMedium, color = StudioInk)
         }
 
         item {
@@ -380,7 +380,9 @@ private fun SettingsSubPageContainer(
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(title, style = MaterialTheme.typography.titleLarge, color = StudioInk)
-                    Text(subtitle, style = MaterialTheme.typography.bodySmall, color = StudioInkMuted)
+                    if (subtitle.isNotBlank()) {
+                        Text(subtitle, style = MaterialTheme.typography.bodySmall, color = StudioInkMuted)
+                    }
                 }
             }
         }

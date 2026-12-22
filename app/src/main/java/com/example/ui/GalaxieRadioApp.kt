@@ -275,7 +275,7 @@ fun GalaxieRadioApp(
 
                             StudioTab.MIXEUR -> MixerScreen(
                                 state = state,
-                                onSelectMicInput = viewModel::selectMicInput,
+                                onToggleMicInput = viewModel::toggleMicInput,
                                 onMicVolumeChange = viewModel::setMicVolume,
                                 onToggleMicMute = viewModel::toggleMicMute,
                                 onToggleMusicSource = viewModel::toggleMusicSourceInMixer,
@@ -325,9 +325,10 @@ fun GalaxieRadioApp(
                                 onUpdateLocalServerConfig = viewModel::updateLocalServerConfig,
                                 onToggleLocalServer = viewModel::toggleLocalServerBroadcast,
                                 onOpenLocalStreamBrowser = viewModel::openLocalStreamInBrowser,
-                                onSelectMicInput = viewModel::selectMicInput,
+                                onToggleMicInput = viewModel::toggleMicInput,
                                 onSetPhoneOutputEnabled = viewModel::setPhoneOutputEnabled,
                                 onToggleOutputDevice = viewModel::toggleOutputDeviceInMixer,
+                                onTestAudioOutput = viewModel::testAudioOutput,
                                 onRefreshDevices = viewModel::refreshPermissions,
                                 onOpenBluetoothSettings = viewModel::openBluetoothSettings,
                                 onOpenSoundSettings = viewModel::openSoundSettings,

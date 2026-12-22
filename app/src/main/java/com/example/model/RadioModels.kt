@@ -193,6 +193,7 @@ data class MusicFolderItem(
 @Immutable
 data class MixerState(
     val selectedMicInputId: Int? = null,
+    val selectedMicInputIds: Set<Int> = emptySet(),
     val micVolume: Float = 1.0f,
     val micMuted: Boolean = false,
     val enabledMusicSources: Set<AudioSourceType> = setOf(AudioSourceType.LOCAL_FILES),
@@ -355,6 +356,7 @@ data class TranscriptionUiState(
     val isAvailable: Boolean = true,
     val isListening: Boolean = false,
     val isUsingOnDevice: Boolean = false,
+    val engineLabel: String = "Peut passer par le service vocal Android",
     val partialText: String = "",
     val lines: List<TranscriptionLine> = emptyList(),
     val statusMessage: String = "Prêt",
@@ -439,6 +441,7 @@ data class RadioUiState(
     val icecastConnection: ConnectionState = ConnectionState.Disconnected,
     val localServerConnection: ConnectionState = ConnectionState.Disconnected,
     val isPhoneBroadcastLive: Boolean = false,
+    val isTestingOutput: Boolean = false,
     val isMasterOnAir: Boolean = false,
     val telemetry: BroadcastTelemetry = BroadcastTelemetry(),
     val settings: RadioSettings = RadioSettings(),
@@ -453,13 +456,26 @@ data class RadioUiState(
 )
 
 fun defaultSemVerInfo(): SemVerEvaluation = SemVerEvaluation(
-    versionName = "1.6.0",
-    versionCode = 8,
+    versionName = "1.7.0",
+    versionCode = 9,
     appId = "fr.galaxie.radio",
-    majorJustification = "1 — Données, playlists, réglages Icecast/Wi-Fi et endpoints /stream & /status entièrement rétrocompatibles.",
-    minorJustification = "6 — Ajout de l'envoi par Entrée (Maj+Entrée = saut de ligne) sur le prompteur web, d'une file d'attente FIFO dans l'app (l'ancien texte reste affiché jusqu'à ce qu'il soit entièrement passé) et de la sécurisation indépendante du prompteur (jeton chiffré via Android Keystore).",
-    patchJustification = "0 — Nouvelle version mineure regroupant ces évolutions du prompteur.",
+    majorJustification = "1 — Données, playlists, réglages Icecast/Wi-Fi et contrats /stream & /status entièrement rétrocompatibles.",
+    minorJustification = "7 — Durcissement prompteur (404 quand désactivé, plafond cumulé 256 Ko, limitation de tentatives par IP + alertes UI), transparence du moteur de transcription et exécution de la transcription/polling prompteur dans le service de premier plan avec verrous CPU/Wi-Fi.",
+    patchJustification = "0 — Nouvelle version mineure regroupant ces améliorations fonctionnelles, de sécurité et de continuité en arrière-plan.",
     changelog = listOf(
+        SemVerChange(
+            version = "1.7.0",
+            date = "Déc. 2026",
+            typeLabel = "SÉCURITÉ PROMPTEUR, TRANSCRIPTION & ARRIÈRE-PLAN",
+            summary = "Contrôle strict /prompter, plafond 256 Ko, anti-bruteforce IP, étiquette vocale claire et continuité écran éteint",
+            details = listOf(
+                "/prompter et /promter renvoient 404 Not Found (GET et POST) lorsque le prompteur est désactivé dans les réglages",
+                "Texte cumulé du prompteur plafonné à 256 Ko (troncature propre par le début, respect UTF-8 et retours à la ligne) en cohérence avec la file de 50 messages",
+                "Limitation de tentatives par IP (délai progressif puis blocage temporaire exponentiel 429 Retry-After) et avertissements ambre dans le Studio et les Réglages quand le prompteur local est ouvert sans mot de passe",
+                "Transcription : priorité au moteur local hors ligne lorsqu'il est disponible et mention explicite « Peut passer par le service vocal Android » en mode repli",
+                "Transcription vocale et polling réseau du prompteur hébergés dans RadioBroadcastService / BroadcastEngines (survivent à onCleared), verrous PARTIAL_WAKE_LOCK et WifiLock actifs pendant la diffusion et horloge monotone elapsedRealtime pour le décodeur local"
+            )
+        ),
         SemVerChange(
             version = "1.6.0",
             date = "Déc. 2026",

@@ -92,3 +92,112 @@ class MetadataDeduplicator {
         lastSent = null
     }
 }
+
+/**
+ * Thread-safe, bounded per-IP rate limiter for local HTTP authentication endpoints.
+ * Applies progressive delay on repeated failures and a temporary exponential lockout after
+ * [maxFailuresBeforeLock] consecutive invalid attempts.
+ */
+class AuthRateLimiter(
+    private val maxFailuresBeforeLock: Int = 5,
+    private val baseLockoutMs: Long = 15_000L,
+    private val maxLockoutMs: Long = 5 * 60_000L,
+    private val failureWindowMs: Long = 2 * 60_000L,
+    private val maxTrackedClients: Int = 256,
+    private val clockMs: () -> Long = { System.currentTimeMillis() }
+) {
+    private data class Entry(
+        var failures: Int = 0,
+        var lastFailureMs: Long = 0L,
+        var lockedUntilMs: Long = 0L
+    )
+
+    private val lock = Any()
+    private val entries = LinkedHashMap<String, Entry>()
+
+    /**
+     * Returns remaining lockout duration in whole seconds (rounded up), or 0 if not locked.
+     */
+    fun retryAfterSeconds(clientKey: String): Long = synchronized(lock) {
+        val now = clockMs()
+        val entry = entries[clientKey] ?: return 0L
+        if (entry.lockedUntilMs > now) {
+            return ((entry.lockedUntilMs - now) + 999L) / 1000L
+        }
+        if (entry.lockedUntilMs > 0L) {
+            // Lock expired; start fresh after waiting out the lockout period
+            entry.lockedUntilMs = 0L
+            if (now - entry.lastFailureMs > failureWindowMs) {
+                entries.remove(clientKey)
+            }
+        } else if (now - entry.lastFailureMs > failureWindowMs) {
+            entries.remove(clientKey)
+        }
+        return 0L
+    }
+
+    /**
+     * Records a failed authentication attempt for [clientKey].
+     * Returns the active lockout duration in seconds if locked, or 0 otherwise.
+     */
+    fun recordFailure(clientKey: String): Long = synchronized(lock) {
+        val now = clockMs()
+        evictIfNeededLocked(now)
+
+        val existing = entries[clientKey]
+        val entry = if (existing == null || (existing.lockedUntilMs <= now && now - existing.lastFailureMs > failureWindowMs)) {
+            Entry().also { entries[clientKey] = it }
+        } else {
+            existing
+        }
+
+        entry.failures++
+        entry.lastFailureMs = now
+
+        if (entry.failures >= maxFailuresBeforeLock) {
+            val exponent = (entry.failures - maxFailuresBeforeLock).coerceIn(0, 10)
+            val multiplier = 1L shl exponent
+            val lockoutMs = minOf(maxLockoutMs, baseLockoutMs.saturatingMultiply(multiplier))
+            entry.lockedUntilMs = now + lockoutMs
+            return ((lockoutMs + 999L) / 1000L).coerceAtLeast(1L)
+        }
+        return 0L
+    }
+
+    /**
+     * Suggested progressive delay (ms) after failed attempts before responding 401.
+     */
+    fun suggestedDelayMs(clientKey: String): Long = synchronized(lock) {
+        val failures = entries[clientKey]?.failures ?: return 0L
+        return minOf(failures * 250L, 1500L)
+    }
+
+    fun recordSuccess(clientKey: String) {
+        synchronized(lock) {
+            entries.remove(clientKey)
+        }
+    }
+
+    private fun evictIfNeededLocked(now: Long) {
+        if (entries.size < maxTrackedClients) return
+        val it = entries.entries.iterator()
+        while (it.hasNext()) {
+            val e = it.next().value
+            if (e.lockedUntilMs <= now && now - e.lastFailureMs > failureWindowMs) {
+                it.remove()
+            }
+        }
+        while (entries.size >= maxTrackedClients) {
+            val first = entries.entries.iterator()
+            if (!first.hasNext()) break
+            first.next()
+            first.remove()
+        }
+    }
+
+    private fun Long.saturatingMultiply(other: Long): Long {
+        if (this == 0L || other == 0L) return 0L
+        return if (this > Long.MAX_VALUE / other) Long.MAX_VALUE else this * other
+    }
+}
+

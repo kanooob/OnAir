@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Flip
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -666,12 +667,6 @@ fun PrompterSettingsDialog(
                                     }
                                 }
                             }
-                        } else {
-                            Text(
-                                text = "Astuce : démarrez le serveur Wi-Fi local pour envoyer du texte en direct via POST /prompter (texte brut ou JSON {\"text\":\"...\"}).",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = StudioInkSubtle
-                            )
                         }
                     }
 
@@ -895,6 +890,36 @@ fun PrompterSettingsDialog(
                             style = MaterialTheme.typography.bodySmall,
                             color = StudioInkSubtle
                         )
+                    }
+                    if (!requireAuth || authToken.isBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = CueAmber.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, CueAmber.copy(alpha = 0.55f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("prompter_settings_unsecured_warning")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.LockOpen,
+                                    contentDescription = null,
+                                    tint = CueAmber,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "Sans mot de passe, toute personne sur votre Wi-Fi local peut lire et envoyer du texte sur /prompter et /promter tant que le serveur local tourne.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = CueAmber
+                                )
+                            }
+                        }
                     }
                 }
 

@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.log10
 import kotlin.math.max
@@ -28,13 +29,11 @@ data class MicTelemetry(
     val levelNormalized: Float = 0f,
     val levelDb: Float = -60f,
     val elapsedMs: Long = 0L,
+    val activeMicCount: Int = 0,
+    val warning: String? = null,
     val error: String? = null
 )
 
-/**
- * Pure state-transition rules for microphone talk-state so transitions are unit-testable
- * without Android hardware dependencies.
- */
 object MicStateTransitions {
     fun afterStartAttempt(started: Boolean): TalkState =
         if (started) TalkState.LIVE_MIC else TalkState.IDLE
@@ -47,10 +46,99 @@ object MicStateTransitions {
 }
 
 /**
- * Real-time PCM microphone capture engine for live voice breaks ("Prise de parole").
- * Computes true RMS/dBFS levels, optionally monitors voice on the chosen output device,
- * and forwards raw PCM bytes to the Webradio/Local HTTP streaming engine.
+ * Pure PCM helpers for mixing multiple microphone streams and resampling 44.1kHz -> 16kHz.
  */
+object MicPcmUtils {
+    fun mixSamples(primary: ByteArray, primaryLen: Int, extras: List<ShortArray>, gain: Float): Float {
+        val sampleCount = primaryLen / 2
+        if (sampleCount <= 0) return -60f
+        var sumSquares = 0.0
+        var i = 0
+        var sIdx = 0
+        while (i + 1 < primaryLen) {
+            val low = primary[i].toInt() and 0xFF
+            val high = primary[i + 1].toInt()
+            var sum = (high shl 8) or low
+            for (extra in extras) {
+                if (sIdx < extra.size) {
+                    sum += extra[sIdx].toInt()
+                }
+            }
+            val boosted = (sum * gain).toInt()
+                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            primary[i] = (boosted and 0xFF).toByte()
+            primary[i + 1] = ((boosted shr 8) and 0xFF).toByte()
+            val norm = boosted / 32768.0
+            sumSquares += norm * norm
+            i += 2
+            sIdx++
+        }
+        val rms = sqrt(sumSquares / sampleCount)
+        return if (rms > 1e-6) (20.0 * log10(rms)).toFloat().coerceIn(-60f, 0f) else -60f
+    }
+
+    fun resamplePcm16To16k(
+        input: ByteArray,
+        inputLen: Int,
+        inputSampleRate: Int = 44100,
+        targetSampleRate: Int = 16000
+    ): ByteArray {
+        val inSamples = inputLen / 2
+        if (inSamples <= 0) return ByteArray(0)
+        if (inputSampleRate == targetSampleRate) return input.copyOf(inputLen)
+        val ratio = inputSampleRate.toDouble() / targetSampleRate.toDouble()
+        val outSamples = (inSamples / ratio).toInt().coerceAtLeast(1)
+        val out = ByteArray(outSamples * 2)
+        for (o in 0 until outSamples) {
+            val srcPos = o * ratio
+            val i0 = srcPos.toInt().coerceIn(0, inSamples - 1)
+            val i1 = (i0 + 1).coerceIn(0, inSamples - 1)
+            val frac = srcPos - i0
+            val s0 = ((input[i0 * 2 + 1].toInt() shl 8) or (input[i0 * 2].toInt() and 0xFF)).toShort().toDouble()
+            val s1 = ((input[i1 * 2 + 1].toInt() shl 8) or (input[i1 * 2].toInt() and 0xFF)).toShort().toDouble()
+            val interp = (s0 + (s1 - s0) * frac).toInt()
+                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            out[o * 2] = (interp and 0xFF).toByte()
+            out[o * 2 + 1] = ((interp shr 8) and 0xFF).toByte()
+        }
+        return out
+    }
+}
+
+private class SecondaryMicBuffer(capacityShorts: Int = 32768) {
+    private val ring = ShortArray(capacityShorts)
+    private var readPos = 0
+    private var writePos = 0
+    private var count = 0
+    private val lock = Any()
+
+    fun writeBytes(bytes: ByteArray, len: Int) = synchronized(lock) {
+        var i = 0
+        while (i + 1 < len) {
+            val s = ((bytes[i + 1].toInt() shl 8) or (bytes[i].toInt() and 0xFF)).toShort()
+            ring[writePos] = s
+            writePos = (writePos + 1) % ring.size
+            if (count < ring.size) {
+                count++
+            } else {
+                readPos = (readPos + 1) % ring.size
+            }
+            i += 2
+        }
+    }
+
+    fun readShorts(sampleCount: Int): ShortArray = synchronized(lock) {
+        val out = ShortArray(sampleCount)
+        val toRead = minOf(sampleCount, count)
+        for (i in 0 until toRead) {
+            out[i] = ring[readPos]
+            readPos = (readPos + 1) % ring.size
+        }
+        count -= toRead
+        out
+    }
+}
+
 class MicrophoneEngine(
     private val onPcmFrame: (ByteArray, Int) -> Unit = { _, _ -> }
 ) {
@@ -62,7 +150,8 @@ class MicrophoneEngine(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val generation = AtomicLong(0L)
     private var captureJob: Job? = null
-    private var audioRecord: AudioRecord? = null
+    private val secondaryJobs = CopyOnWriteArrayList<Job>()
+    private val activeRecords = CopyOnWriteArrayList<AudioRecord>()
     private var monitorTrack: AudioTrack? = null
 
     @Volatile
@@ -73,6 +162,9 @@ class MicrophoneEngine(
 
     @Volatile
     private var monitorEnabled: Boolean = false
+
+    @Volatile
+    var onVoicePcmForTranscription: ((ByteArray, Int) -> Unit)? = null
 
     private val _telemetry = MutableStateFlow(MicTelemetry())
     val telemetry: StateFlow<MicTelemetry> = _telemetry.asStateFlow()
@@ -89,12 +181,14 @@ class MicrophoneEngine(
         monitorEnabled = enabled
     }
 
-    /**
-     * Attempts to initialize and start microphone capture.
-     * Returns true ONLY once AudioRecord confirms RECORDSTATE_RECORDING.
-     */
+    fun start(preferredOutput: AudioDeviceInfo? = null, preferredInput: AudioDeviceInfo? = null): Boolean =
+        start(preferredOutput = preferredOutput, preferredInputs = listOfNotNull(preferredInput))
+
     @SuppressLint("MissingPermission")
-    fun start(preferredOutput: AudioDeviceInfo? = null, preferredInput: AudioDeviceInfo? = null): Boolean {
+    fun start(
+        preferredOutput: AudioDeviceInfo? = null,
+        preferredInputs: List<AudioDeviceInfo> = emptyList()
+    ): Boolean {
         if (captureJob?.isActive == true && _telemetry.value.isActive) return true
 
         val myGen = generation.incrementAndGet()
@@ -102,18 +196,17 @@ class MicrophoneEngine(
             .coerceAtLeast(4096)
         val bufferSize = max(minBufIn, 4096)
 
-        val record = runCatching {
-            AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                sampleRate,
-                channelConfigIn,
-                encoding,
-                bufferSize * 2
-            )
-        }.getOrNull()
+        val targets: List<AudioDeviceInfo?> = if (preferredInputs.isEmpty()) listOf(null) else preferredInputs
+        val opened = mutableListOf<Pair<AudioRecord, AudioDeviceInfo?>>()
 
-        if (record == null || record.state != AudioRecord.STATE_INITIALIZED) {
-            runCatching { record?.release() }
+        for (target in targets) {
+            val rec = createAndStartRecord(bufferSize, target)
+            if (rec != null) {
+                opened.add(rec to target)
+            }
+        }
+
+        if (opened.isEmpty()) {
             _telemetry.value = MicTelemetry(
                 isActive = false,
                 error = "Impossible d'initialiser le microphone"
@@ -121,8 +214,14 @@ class MicrophoneEngine(
             return false
         }
 
-        preferredInput?.let { runCatching { record.preferredDevice = it } }
-        audioRecord = record
+        val warningMsg = if (preferredInputs.size > 1 && opened.size < preferredInputs.size) {
+            "${opened.size}/${preferredInputs.size} micro(s) actif(s) (limite système)"
+        } else {
+            null
+        }
+
+        activeRecords.clear()
+        opened.forEach { activeRecords.add(it.first) }
 
         if (monitorEnabled) {
             runCatching {
@@ -151,50 +250,50 @@ class MicrophoneEngine(
             }
         }
 
-        val startError = runCatching { record.startRecording() }.exceptionOrNull()
-        val isRecording = startError == null && record.recordingState == AudioRecord.RECORDSTATE_RECORDING
-        if (!isRecording) {
-            releaseHardware()
-            _telemetry.value = MicTelemetry(
-                isActive = false,
-                error = startError?.localizedMessage
-                    ?.let { "Microphone indisponible : $it" }
-                    ?: "Impossible de démarrer l'enregistrement micro"
-            )
-            return false
+        val primaryRecord = opened.first().first
+        val secondaryBuffers = mutableListOf<SecondaryMicBuffer>()
+        secondaryJobs.clear()
+
+        for (idx in 1 until opened.size) {
+            val secRecord = opened[idx].first
+            val ring = SecondaryMicBuffer()
+            secondaryBuffers.add(ring)
+            val secJob = scope.launch {
+                val secBuf = ByteArray(bufferSize)
+                while (isActive && myGen == generation.get() && secRecord.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    val read = runCatching { secRecord.read(secBuf, 0, secBuf.size) }.getOrDefault(-1)
+                    if (read > 0) {
+                        ring.writeBytes(secBuf, read)
+                    } else if (read < 0) {
+                        break
+                    }
+                }
+            }
+            secondaryJobs.add(secJob)
         }
 
         val startedAt = SystemClock.elapsedRealtime()
-        _telemetry.value = MicTelemetry(isActive = true, elapsedMs = 0L)
+        _telemetry.value = MicTelemetry(
+            isActive = true,
+            elapsedMs = 0L,
+            activeMicCount = opened.size,
+            warning = warningMsg
+        )
 
         captureJob = scope.launch {
             val buffer = ByteArray(bufferSize)
             try {
-                while (isActive && myGen == generation.get() && record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    val read = runCatching { record.read(buffer, 0, buffer.size) }.getOrDefault(-1)
+                while (isActive && myGen == generation.get() && primaryRecord.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    val read = runCatching { primaryRecord.read(buffer, 0, buffer.size) }.getOrDefault(-1)
                     if (read > 0) {
-                        var sumSquares = 0.0
-                        val sampleCount = read / 2
                         val currentGain = if (muted) 0f else gain
-
-                        var i = 0
-                        while (i + 1 < read) {
-                            val low = buffer[i].toInt() and 0xFF
-                            val high = buffer[i + 1].toInt()
-                            val sample = (high shl 8) or low
-                            val boosted = (sample * currentGain).toInt()
-                                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                            if (currentGain != 1.0f) {
-                                buffer[i] = (boosted and 0xFF).toByte()
-                                buffer[i + 1] = ((boosted shr 8) and 0xFF).toByte()
-                            }
-                            val norm = boosted / 32768.0
-                            sumSquares += norm * norm
-                            i += 2
+                        val sampleCount = read / 2
+                        val extras = if (secondaryBuffers.isNotEmpty()) {
+                            secondaryBuffers.map { it.readShorts(sampleCount) }
+                        } else {
+                            emptyList()
                         }
-
-                        val rms = if (sampleCount > 0) sqrt(sumSquares / sampleCount) else 0.0
-                        val db = if (rms > 1e-6) (20.0 * log10(rms)).toFloat().coerceIn(-60f, 0f) else -60f
+                        val db = MicPcmUtils.mixSamples(buffer, read, extras, currentGain)
                         val normalized = ((db + 54f) / 54f).coerceIn(0f, 1f)
 
                         if (myGen == generation.get()) {
@@ -202,9 +301,14 @@ class MicrophoneEngine(
                                 isActive = true,
                                 levelNormalized = normalized,
                                 levelDb = db,
-                                elapsedMs = SystemClock.elapsedRealtime() - startedAt
+                                elapsedMs = SystemClock.elapsedRealtime() - startedAt,
+                                activeMicCount = opened.size,
+                                warning = warningMsg
                             )
                             onPcmFrame(buffer, read)
+                            if (!muted) {
+                                onVoicePcmForTranscription?.invoke(buffer, read)
+                            }
                         }
 
                         if (monitorEnabled) {
@@ -224,10 +328,42 @@ class MicrophoneEngine(
         return true
     }
 
+    @SuppressLint("MissingPermission")
+    private fun createAndStartRecord(bufferSize: Int, preferredInput: AudioDeviceInfo?): AudioRecord? {
+        val record = runCatching {
+            AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                sampleRate,
+                channelConfigIn,
+                encoding,
+                bufferSize * 2
+            )
+        }.getOrNull() ?: return null
+
+        if (record.state != AudioRecord.STATE_INITIALIZED) {
+            runCatching { record.release() }
+            return null
+        }
+
+        preferredInput?.let { runCatching { record.preferredDevice = it } }
+        val started = runCatching {
+            record.startRecording()
+            record.recordingState == AudioRecord.RECORDSTATE_RECORDING
+        }.getOrDefault(false)
+
+        if (!started) {
+            runCatching { record.release() }
+            return null
+        }
+        return record
+    }
+
     fun stop() {
         generation.incrementAndGet()
         captureJob?.cancel()
         captureJob = null
+        secondaryJobs.forEach { it.cancel() }
+        secondaryJobs.clear()
         releaseHardware()
         _telemetry.value = MicTelemetry(isActive = false, levelNormalized = 0f, levelDb = -60f)
     }
@@ -235,15 +371,15 @@ class MicrophoneEngine(
     fun getSampleRate(): Int = sampleRate
 
     private fun releaseHardware() {
-        runCatching {
-            audioRecord?.let {
-                if (it.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    it.stop()
+        activeRecords.forEach { rec ->
+            runCatching {
+                if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    rec.stop()
                 }
-                it.release()
+                rec.release()
             }
         }
-        audioRecord = null
+        activeRecords.clear()
 
         runCatching {
             monitorTrack?.let {

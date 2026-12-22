@@ -7,6 +7,7 @@ import android.media.AudioDeviceInfo
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.net.Uri
+import android.os.PowerManager
 import android.provider.OpenableColumns
 import com.example.model.AudioSourceType
 import com.example.model.AudioTrackItem
@@ -101,6 +102,9 @@ class RadioPlayerEngine(
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                     .build()
             )
+            runCatching {
+                player.setWakeMode(context, PowerManager.PARTIAL_WAKE_LOCK)
+            }
             preferredDevice?.let { player.preferredDevice = it }
 
             if (track.sourceType == AudioSourceType.EXTERNAL_STREAM) {

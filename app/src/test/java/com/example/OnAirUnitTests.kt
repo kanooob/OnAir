@@ -7,12 +7,16 @@ import com.example.model.SavedOutputDevice
 import com.example.model.TalkState
 import com.example.model.defaultPresetJingles
 import com.example.radio.AacAdtsEncoder
+import com.example.radio.AuthRateLimiter
 import com.example.radio.BuiltinJingleSynth
 import com.example.radio.HttpSecurityUtils
 import com.example.radio.MetadataDeduplicator
 import com.example.radio.MetadataFormatter
+import com.example.radio.MicPcmUtils
 import com.example.radio.MicStateTransitions
 import com.example.radio.OutputDeviceResolver
+import com.example.radio.OutputTestTonePlayer
+import com.example.radio.PrompterTextParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -296,5 +300,117 @@ class OnAirUnitTests {
         assertTrue(remembered.isActive)
         assertTrue(remembered.id < 0)
         assertFalse(resolved.devices.first { it.name == "AirPods Pro" }.isActive)
+    }
+
+    @Test
+    fun micPcmUtils_mixSamples_combinesPrimaryAndExtraAndClamps() {
+        val primary = byteArrayOf(
+            (1000 and 0xFF).toByte(), (1000 shr 8).toByte(),
+            (30000 and 0xFF).toByte(), (30000 shr 8).toByte()
+        )
+        val extra = shortArrayOf(500, 10000)
+
+        val db = MicPcmUtils.mixSamples(primary, primary.size, listOf(extra), gain = 1.0f)
+
+        val s0 = ((primary[1].toInt() shl 8) or (primary[0].toInt() and 0xFF)).toShort().toInt()
+        val s1 = ((primary[3].toInt() shl 8) or (primary[2].toInt() and 0xFF)).toShort().toInt()
+        assertEquals(1500, s0)
+        assertEquals(Short.MAX_VALUE.toInt(), s1)
+        assertTrue(db > -60f)
+    }
+
+    @Test
+    fun micPcmUtils_resamplePcm16To16k_producesExpectedLengthAndPreservesSignal() {
+        val inSamples = 441
+        val input = ByteArray(inSamples * 2)
+        for (i in 0 until inSamples) {
+            val s = 12000
+            input[i * 2] = (s and 0xFF).toByte()
+            input[i * 2 + 1] = ((s shr 8) and 0xFF).toByte()
+        }
+
+        val out = MicPcmUtils.resamplePcm16To16k(input, input.size, inputSampleRate = 44100, targetSampleRate = 16000)
+        val outSamples = out.size / 2
+        assertEquals(160, outSamples)
+        val firstSample = ((out[1].toInt() shl 8) or (out[0].toInt() and 0xFF)).toShort().toInt()
+        assertEquals(12000, firstSample)
+    }
+
+    @Test
+    fun outputTestTonePlayer_buildTestChimePcm_isNonEmptyAndNonSilent() {
+        val pcm = OutputTestTonePlayer.buildTestChimePcm(44100)
+        assertTrue("Chime PCM should be non-empty", pcm.isNotEmpty())
+        val peak = pcm.maxOf { abs(it.toInt()) }
+        assertTrue("Chime PCM should be audible (peak=$peak)", peak > 1000)
+    }
+
+    @Test
+    fun prompterTextParser_appendBounded_capsAt256KbAndTruncatesStart() {
+        var accumulated = ""
+        val chunk = "Ligne de script radio avec accents éàùçô — ${"A".repeat(4000)}"
+        repeat(80) { i ->
+            accumulated = PrompterTextParser.appendBounded(
+                existing = accumulated,
+                incoming = "MSG_$i $chunk"
+            )
+        }
+        val bytes = accumulated.toByteArray(Charsets.UTF_8)
+        assertTrue("Expected <= 256 KB, got ${bytes.size}", bytes.size <= PrompterTextParser.MAX_ACCUMULATED_TEXT_BYTES)
+        assertTrue("Latest message should be preserved", accumulated.contains("MSG_79"))
+        assertFalse("Oldest message should have been dropped", accumulated.contains("MSG_0 "))
+        assertFalse("No replacement char allowed", accumulated.contains('\uFFFD'))
+    }
+
+    @Test
+    fun prompterTextParser_truncateStartUtf8_preservesMultiByteBoundaries() {
+        val repeated = "🎙 Émission directe — café crème\n".repeat(12)
+        val capped = PrompterTextParser.truncateStartUtf8(repeated, maxBytes = 100)
+        val bytes = capped.toByteArray(Charsets.UTF_8)
+        assertTrue("Expected <= 100 bytes, got ${bytes.size}", bytes.size <= 100)
+        assertFalse("Should never split a UTF-8 code point", capped.contains('\uFFFD'))
+        assertTrue("Should keep the tail content", capped.endsWith("café crème\n"))
+    }
+
+    @Test
+    fun authRateLimiter_appliesDelayLocksOutBacksOffAndResets() {
+        var nowMs = 100_000L
+        val limiter = AuthRateLimiter(
+            maxFailuresBeforeLock = 3,
+            baseLockoutMs = 10_000L,
+            maxLockoutMs = 60_000L,
+            failureWindowMs = 30_000L,
+            maxTrackedClients = 4,
+            clockMs = { nowMs }
+        )
+
+        val ip = "192.168.1.42"
+        assertEquals(0L, limiter.retryAfterSeconds(ip))
+        assertEquals(0L, limiter.suggestedDelayMs(ip))
+
+        assertEquals(0L, limiter.recordFailure(ip))
+        assertEquals(250L, limiter.suggestedDelayMs(ip))
+        assertEquals(0L, limiter.recordFailure(ip))
+        assertEquals(500L, limiter.suggestedDelayMs(ip))
+
+        val firstLock = limiter.recordFailure(ip)
+        assertEquals(10L, firstLock)
+        assertEquals(10L, limiter.retryAfterSeconds(ip))
+
+        // Wait out lockout and fail again -> exponential backoff (20s)
+        nowMs += 10_001L
+        assertEquals(0L, limiter.retryAfterSeconds(ip))
+        val secondLock = limiter.recordFailure(ip)
+        assertEquals(20L, secondLock)
+
+        // Successful auth clears lockout and counters
+        limiter.recordSuccess(ip)
+        assertEquals(0L, limiter.retryAfterSeconds(ip))
+        assertEquals(0L, limiter.suggestedDelayMs(ip))
+
+        // Bounded client tracking under many distinct IPs
+        for (i in 1..10) {
+            limiter.recordFailure("10.0.0.$i")
+        }
+        assertEquals(0L, limiter.retryAfterSeconds("10.0.0.1"))
     }
 }

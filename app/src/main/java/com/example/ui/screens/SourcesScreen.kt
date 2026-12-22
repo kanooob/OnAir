@@ -107,19 +107,11 @@ fun SourcesScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item {
-            Column {
-                Text(
-                    text = "Sons & bibliothèque",
-                    style = MaterialTheme.typography.headlineMedium,
-                    color = StudioInk
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = "Gérez vos jingles rapides, vos dossiers de musique et vos radios en direct.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = StudioInkMuted
-                )
-            }
+            Text(
+                text = "Sons & bibliothèque",
+                style = MaterialTheme.typography.headlineMedium,
+                color = StudioInk
+            )
         }
 
         // Jingles Soundboard Management Section
@@ -365,7 +357,7 @@ fun SourcesScreen(
         if (state.localQueue.isEmpty()) {
             item {
                 Text(
-                    text = "Aucun fichier importé. Ajoutez un dossier ou des pistes audio ci-dessus.",
+                    text = "Aucun fichier",
                     style = MaterialTheme.typography.bodySmall,
                     color = StudioInkSubtle
                 )

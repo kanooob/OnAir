@@ -10,9 +10,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
@@ -32,6 +34,8 @@ class RadioBroadcastService : Service() {
 
     private val binder = LocalBinder()
     private lateinit var serviceEngines: BroadcastEngines
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     companion object {
         const val CHANNEL_ID = "galaxie_radio_broadcast"
@@ -86,6 +90,7 @@ class RadioBroadcastService : Service() {
         // Never show "EN DIRECT" if the OS restarted the service with a null intent and no real broadcast
         if (intent == null) {
             if (!serviceEngines.isActuallyBroadcasting()) {
+                releaseLocks()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
@@ -96,6 +101,7 @@ class RadioBroadcastService : Service() {
             ACTION_STOP -> {
                 serviceEngines.stopAllBroadcast()
                 onStopRequested?.invoke()
+                releaseLocks()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
@@ -125,15 +131,64 @@ class RadioBroadcastService : Service() {
                 val notification = buildNotification(title, subtitle)
 
                 startForegroundWithAppropriateTypes(notification, includeMic = hasMicPerm)
+                acquireLocksIfNeeded()
             }
         }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
-        // Ensure no orphaned hardware/sockets if the service itself is torn down
+        // Ensure no orphaned hardware/sockets or wake locks if the service itself is torn down
+        releaseLocks()
         serviceEngines.stopAllBroadcast()
         super.onDestroy()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun acquireLocksIfNeeded() {
+        runCatching {
+            val pm = getSystemService(PowerManager::class.java)
+            if (pm != null) {
+                val wl = wakeLock ?: pm.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "OnAir::BroadcastWakeLock"
+                ).apply {
+                    setReferenceCounted(false)
+                    wakeLock = this
+                }
+                if (!wl.isHeld) {
+                    wl.acquire()
+                }
+            }
+        }
+        runCatching {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            if (wm != null) {
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                val wifi = wifiLock ?: wm.createWifiLock(mode, "OnAir::BroadcastWifiLock").apply {
+                    setReferenceCounted(false)
+                    wifiLock = this
+                }
+                if (!wifi.isHeld) {
+                    wifi.acquire()
+                }
+            }
+        }
+    }
+
+    private fun releaseLocks() {
+        runCatching {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        }
+        wakeLock = null
+        runCatching {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        }
+        wifiLock = null
     }
 
     private fun startForegroundWithAppropriateTypes(notification: Notification, includeMic: Boolean) {

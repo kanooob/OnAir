@@ -8,6 +8,7 @@ import android.util.Base64
 import com.example.model.ConnectionState
 import com.example.model.IcecastConfig
 import com.example.model.LocalServerConfig
+import fr.galaxie.radio.BuildConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -141,6 +142,13 @@ class WebradioStreamEngine(private val context: Context) {
     @Volatile
     var onPrompterTextReceived: ((String) -> Unit)? = null
 
+    private val prompterTextLock = Any()
+    private val prompterAuthLimiter = AuthRateLimiter()
+    private val localServerAuthLimiter = AuthRateLimiter()
+
+    @Volatile
+    private var prompterEnabled: Boolean = false
+
     @Volatile
     private var currentPrompterText: String = ""
 
@@ -153,9 +161,20 @@ class WebradioStreamEngine(private val context: Context) {
     @Volatile
     private var prompterAuthToken: String = ""
 
+    fun setPrompterEnabled(enabled: Boolean) {
+        prompterEnabled = enabled
+    }
+
+    fun isPrompterEnabled(): Boolean = prompterEnabled
+
     fun updatePrompterText(text: String) {
-        currentPrompterText = text
-        currentPrompterUpdatedAtMs = System.currentTimeMillis()
+        synchronized(prompterTextLock) {
+            currentPrompterText = PrompterTextParser.truncateStartUtf8(
+                text = text,
+                maxBytes = PrompterTextParser.MAX_ACCUMULATED_TEXT_BYTES
+            )
+            currentPrompterUpdatedAtMs = System.currentTimeMillis()
+        }
     }
 
     fun setPrompterSecurity(requireAuth: Boolean, token: String) {
@@ -440,7 +459,7 @@ class WebradioStreamEngine(private val context: Context) {
                     append("PUT $safeMount HTTP/1.1\r\n")
                     append("Host: $safeHost:${config.port}\r\n")
                     append("Authorization: Basic $authHeader\r\n")
-                    append("User-Agent: OnAir/1.4.0\r\n")
+                    append("User-Agent: OnAir/${BuildConfig.VERSION_NAME}\r\n")
                     append("Content-Type: $contentType\r\n")
                     append("Ice-Public: ${if (config.isPublic) "1" else "0"}\r\n")
                     append("Ice-Name: $safeName\r\n")
@@ -1253,6 +1272,9 @@ class WebradioStreamEngine(private val context: Context) {
                     if (r.ok) {
                       sessionStorage.setItem('onair_prompter_key', key);
                       window.location.replace(path + '?key=' + encodeURIComponent(key));
+                    } else if (r.status === 429) {
+                      const retry = r.headers.get('Retry-After') || 'quelques';
+                      errEl.textContent = 'Trop de tentatives. Réessayez dans ' + retry + ' s.';
                     } else {
                       errEl.textContent = 'Code d\'accès incorrect.';
                     }
@@ -1266,7 +1288,7 @@ class WebradioStreamEngine(private val context: Context) {
         """.trimIndent().toByteArray(Charsets.UTF_8)
     }
 
-    private fun handleLocalClient(socket: Socket) {
+    private suspend fun handleLocalClient(socket: Socket) {
         var out: OutputStream? = null
         var streamingHandoff = false
         try {
@@ -1275,6 +1297,7 @@ class WebradioStreamEngine(private val context: Context) {
             val cfg = localServerConfig
             val input = socket.getInputStream()
             out = socket.getOutputStream()
+            val clientIp = socket.inetAddress?.hostAddress ?: "unknown"
 
             if (cfg.localNetworkOnly && !isLocalNetworkAddress(socket.inetAddress)) {
                 sendSimpleHttpError(out, "403 Forbidden", "Accès réservé au réseau local.")
@@ -1342,13 +1365,36 @@ class WebradioStreamEngine(private val context: Context) {
             }
 
             if (cfg.requireAuth && cfg.authToken.isNotBlank()) {
+                val lockedSeconds = localServerAuthLimiter.retryAfterSeconds(clientIp)
+                if (lockedSeconds > 0L) {
+                    drainUnreadBodyQuietly(input, contentLength, isChunked)
+                    sendSimpleHttpError(
+                        out = out,
+                        status = "429 Too Many Requests",
+                        message = "Trop de tentatives. Réessayez dans $lockedSeconds s.",
+                        extraHeaders = listOf("Retry-After" to lockedSeconds.toString())
+                    )
+                    return
+                }
                 val queryToken = extractQueryParam(rawTarget, "token").orEmpty()
                 val provided = if (queryToken.isNotBlank()) queryToken else bearerToken.orEmpty()
                 if (!HttpSecurityUtils.constantTimeEquals(provided, cfg.authToken)) {
                     drainUnreadBodyQuietly(input, contentLength, isChunked)
-                    sendSimpleHttpError(out, "401 Unauthorized", "Jeton d'accès requis (?token=...).")
+                    val newLockSeconds = localServerAuthLimiter.recordFailure(clientIp)
+                    if (newLockSeconds > 0L) {
+                        sendSimpleHttpError(
+                            out = out,
+                            status = "429 Too Many Requests",
+                            message = "Trop de tentatives. Réessayez dans $newLockSeconds s.",
+                            extraHeaders = listOf("Retry-After" to newLockSeconds.toString())
+                        )
+                    } else {
+                        delay(localServerAuthLimiter.suggestedDelayMs(clientIp))
+                        sendSimpleHttpError(out, "401 Unauthorized", "Jeton d'accès requis (?token=...).")
+                    }
                     return
                 }
+                localServerAuthLimiter.recordSuccess(clientIp)
             }
 
             when (path) {
@@ -1429,7 +1475,7 @@ class WebradioStreamEngine(private val context: Context) {
                         .put("maxClients", cfg.maxClients)
                         .put("codec", _activeCodecLabel.value)
                         .put("metadataStatus", _metadataStatus.value.status)
-                        .put("version", "1.6.0")
+                        .put("version", BuildConfig.VERSION_NAME)
                         .toString()
                         .toByteArray(Charsets.UTF_8)
                     sendHttpResponse(
@@ -1442,6 +1488,12 @@ class WebradioStreamEngine(private val context: Context) {
                 }
 
                 "/prompter", "/promter" -> {
+                    if (!prompterEnabled) {
+                        drainUnreadBodyQuietly(input, contentLength, isChunked)
+                        sendSimpleHttpError(out, "404 Not Found", "Prompteur désactivé.")
+                        return
+                    }
+
                     val formatParam = extractQueryParam(rawTarget, "format").orEmpty().lowercase()
                     val wantsJson = formatParam == "json" ||
                         acceptHeader.contains("application/json", ignoreCase = true) ||
@@ -1454,25 +1506,55 @@ class WebradioStreamEngine(private val context: Context) {
                         ?: extractQueryParam(rawTarget, "token")?.takeIf { it.isNotBlank() }
                         ?: bearerToken.orEmpty()
 
-                    if (isPrompterSecured && !HttpSecurityUtils.constantTimeEquals(providedPrompterKey, prompterAuthToken)) {
-                        drainUnreadBodyQuietly(input, contentLength, isChunked)
-                        if ((method == "GET" || method == "HEAD") && !wantsJson) {
-                            sendHttpResponse(
-                                out = out,
-                                status = "200 OK",
-                                contentType = "text/html; charset=utf-8",
-                                body = buildPrompterAuthHtml(path),
-                                includeBody = method == "GET"
-                            )
-                        } else {
+                    if (isPrompterSecured) {
+                        val lockedSeconds = prompterAuthLimiter.retryAfterSeconds(clientIp)
+                        if (lockedSeconds > 0L) {
+                            drainUnreadBodyQuietly(input, contentLength, isChunked)
                             sendSimpleHttpError(
                                 out = out,
-                                status = "401 Unauthorized",
-                                message = "Code d'accès prompteur requis (X-Prompter-Key, Bearer ou ?key=...).",
-                                extraHeaders = listOf("WWW-Authenticate" to "Bearer realm=\"OnAir Prompter\"")
+                                status = "429 Too Many Requests",
+                                message = "Trop de tentatives. Réessayez dans $lockedSeconds s.",
+                                extraHeaders = listOf("Retry-After" to lockedSeconds.toString())
                             )
+                            return
                         }
-                        return
+                        if (!HttpSecurityUtils.constantTimeEquals(providedPrompterKey, prompterAuthToken)) {
+                            drainUnreadBodyQuietly(input, contentLength, isChunked)
+                            val isAuthAttempt = providedPrompterKey.isNotBlank() ||
+                                wantsJson ||
+                                (method != "GET" && method != "HEAD")
+                            if (isAuthAttempt) {
+                                val newLockSeconds = prompterAuthLimiter.recordFailure(clientIp)
+                                if (newLockSeconds > 0L) {
+                                    sendSimpleHttpError(
+                                        out = out,
+                                        status = "429 Too Many Requests",
+                                        message = "Trop de tentatives. Réessayez dans $newLockSeconds s.",
+                                        extraHeaders = listOf("Retry-After" to newLockSeconds.toString())
+                                    )
+                                    return
+                                }
+                                delay(prompterAuthLimiter.suggestedDelayMs(clientIp))
+                            }
+                            if ((method == "GET" || method == "HEAD") && !wantsJson) {
+                                sendHttpResponse(
+                                    out = out,
+                                    status = "200 OK",
+                                    contentType = "text/html; charset=utf-8",
+                                    body = buildPrompterAuthHtml(path),
+                                    includeBody = method == "GET"
+                                )
+                            } else {
+                                sendSimpleHttpError(
+                                    out = out,
+                                    status = "401 Unauthorized",
+                                    message = "Code d'accès prompteur requis (X-Prompter-Key, Bearer ou ?key=...).",
+                                    extraHeaders = listOf("WWW-Authenticate" to "Bearer realm=\"OnAir Prompter\"")
+                                )
+                            }
+                            return
+                        }
+                        prompterAuthLimiter.recordSuccess(clientIp)
                     }
 
                     when (method) {
@@ -1507,17 +1589,30 @@ class WebradioStreamEngine(private val context: Context) {
                                 rawBody = rawBody.toString(Charsets.UTF_8),
                                 contentType = contentTypeHeader
                             )
-                            currentPrompterUpdatedAtMs = System.currentTimeMillis()
+                            val updatedText: String
+                            val updatedAt: Long
+                            synchronized(prompterTextLock) {
+                                updatedAt = System.currentTimeMillis()
+                                currentPrompterUpdatedAtMs = updatedAt
+                                if (extracted.isNotBlank()) {
+                                    currentPrompterText = PrompterTextParser.appendBounded(
+                                        existing = currentPrompterText,
+                                        incoming = extracted,
+                                        maxBytes = PrompterTextParser.MAX_ACCUMULATED_TEXT_BYTES
+                                    )
+                                }
+                                updatedText = currentPrompterText
+                            }
                             if (extracted.isNotBlank()) {
-                                currentPrompterText = if (currentPrompterText.isBlank()) extracted else "${currentPrompterText}\n\n${extracted}"
                                 onPrompterTextReceived?.invoke(extracted)
                             }
 
                             val body = JSONObject()
                                 .put("ok", true)
-                                .put("text", currentPrompterText)
+                                .put("text", updatedText)
                                 .put("length", extracted.length)
-                                .put("updatedAt", currentPrompterUpdatedAtMs)
+                                .put("totalBytes", updatedText.toByteArray(Charsets.UTF_8).size)
+                                .put("updatedAt", updatedAt)
                                 .toString()
                                 .toByteArray(Charsets.UTF_8)
                             sendHttpResponse(
@@ -1531,9 +1626,15 @@ class WebradioStreamEngine(private val context: Context) {
 
                         "GET", "HEAD" -> {
                             if (wantsJson) {
+                                val textSnapshot: String
+                                val updatedSnapshot: Long
+                                synchronized(prompterTextLock) {
+                                    textSnapshot = currentPrompterText
+                                    updatedSnapshot = currentPrompterUpdatedAtMs
+                                }
                                 val body = JSONObject()
-                                    .put("text", currentPrompterText)
-                                    .put("updatedAt", currentPrompterUpdatedAtMs)
+                                    .put("text", textSnapshot)
+                                    .put("updatedAt", updatedSnapshot)
                                     .toString()
                                     .toByteArray(Charsets.UTF_8)
                                 sendHttpResponse(
@@ -1612,7 +1713,7 @@ class WebradioStreamEngine(private val context: Context) {
                             <div>
                               <button class="btn" onclick="restart()">Relancer le direct</button>
                             </div>
-                            <div class="sub" id="info">Flux local · $safeCodec · v1.6.0</div>
+                            <div class="sub" id="info">Flux local · $safeCodec · v${BuildConfig.VERSION_NAME}</div>
                           </div>
                           <script>
                             const qs = window.location.search || '';
@@ -1755,7 +1856,7 @@ class WebradioStreamEngine(private val context: Context) {
             val req = buildString {
                 append("GET $path HTTP/1.1\r\n")
                 append("Host: $host:${config.port}\r\n")
-                append("User-Agent: OnAir/1.4.0\r\n")
+                append("User-Agent: OnAir/${BuildConfig.VERSION_NAME}\r\n")
                 append("Authorization: Basic $creds\r\n")
                 append("Accept: */*\r\n")
                 append("Connection: close\r\n")
