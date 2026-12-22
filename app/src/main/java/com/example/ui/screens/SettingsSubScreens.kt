@@ -326,12 +326,20 @@ fun SettingsBroadcastContent(
         ToggleSettingRow(
             title = "Réseau local (Wi-Fi)",
             checked = s.broadcastLocalWifiEnabled,
-            onCheckedChange = { onUpdateSettings(s.copy(broadcastLocalWifiEnabled = it)) }
+            onCheckedChange = { onUpdateSettings(s.copy(broadcastLocalWifiEnabled = it)) },
+            testTag = "broadcast_target_local_wifi_switch"
         )
         ToggleSettingRow(
             title = "Serveur webradio (Icecast)",
             checked = s.broadcastIcecastEnabled,
-            onCheckedChange = { onUpdateSettings(s.copy(broadcastIcecastEnabled = it)) }
+            onCheckedChange = { onUpdateSettings(s.copy(broadcastIcecastEnabled = it)) },
+            testTag = "broadcast_target_icecast_switch"
+        )
+        ToggleSettingRow(
+            title = "Sortie du téléphone",
+            checked = s.phoneOutputEnabled,
+            onCheckedChange = onSetPhoneOutputEnabled,
+            testTag = "broadcast_target_phone_output_switch"
         )
         if (s.broadcastIcecastEnabled && state.icecastConfig.host.isBlank()) {
             Text(
@@ -340,9 +348,9 @@ fun SettingsBroadcastContent(
                 color = CueAmber
             )
         }
-        if (!s.broadcastLocalWifiEnabled && !s.broadcastIcecastEnabled) {
+        if (!s.broadcastLocalWifiEnabled && !s.broadcastIcecastEnabled && !s.phoneOutputEnabled) {
             Text(
-                text = "Aucune cible réseau sélectionnée.",
+                text = "Aucune cible de diffusion sélectionnée.",
                 style = MaterialTheme.typography.bodySmall,
                 color = CueAmber
             )
@@ -692,8 +700,14 @@ fun SettingsBroadcastContent(
         ToggleSettingRow(
             title = "Activer la sortie du téléphone",
             checked = s.phoneOutputEnabled,
-            onCheckedChange = onSetPhoneOutputEnabled
+            onCheckedChange = onSetPhoneOutputEnabled,
+            testTag = "phone_output_enabled_switch"
         )
+
+        val hasSelectedDisconnected = s.phoneOutputEnabled &&
+            state.outputDevices.any {
+                !it.isConnected && state.mixer.enabledOutputDeviceIds.contains(it.id)
+            }
 
         if (s.phoneOutputEnabled) {
             if (state.outputDevices.isEmpty()) {
@@ -710,8 +724,24 @@ fun SettingsBroadcastContent(
                         onClick = { onToggleOutputDevice(device.id) }
                     )
                 }
+                if (hasSelectedDisconnected) {
+                    Text(
+                        text = "Périphérique conservé : le son y sera redirigé automatiquement dès sa reconnexion.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = CueAmber
+                    )
+                }
             }
         } else {
+            val rememberedName = state.outputDevices.firstOrNull { it.isActive }?.name
+                ?: state.savedOutputDevice?.name
+            if (rememberedName != null) {
+                Text(
+                    text = "Périphérique mémorisé : $rememberedName",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = BroadcastCyan
+                )
+            }
             Text(
                 text = "Vous pouvez couper le son local pour diffuser uniquement vers vos auditeurs.",
                 style = MaterialTheme.typography.bodySmall,
@@ -893,14 +923,26 @@ private fun PhoneOutputDeviceRow(
         else -> device.categoryLabel
     }
     val accent = when {
+        selected && !device.isConnected -> CueAmber
         selected -> SignalEmerald
+        !device.isConnected -> CueAmber.copy(alpha = 0.85f)
         device.isBluetooth -> BroadcastCyan
         else -> StudioInkMuted
     }
+    val containerColor = when {
+        selected && !device.isConnected -> CueAmber.copy(alpha = 0.14f)
+        selected -> SignalEmeraldDim.copy(alpha = 0.45f)
+        else -> StudioRackElevated.copy(alpha = 0.65f)
+    }
+    val borderColor = when {
+        selected && !device.isConnected -> CueAmber.copy(alpha = 0.65f)
+        selected -> SignalEmerald.copy(alpha = 0.7f)
+        else -> StudioHairlineSoft
+    }
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = if (selected) SignalEmeraldDim.copy(alpha = 0.45f) else StudioRackElevated.copy(alpha = 0.65f),
-        border = BorderStroke(1.dp, if (selected) SignalEmerald.copy(alpha = 0.7f) else StudioHairlineSoft),
+        color = containerColor,
+        border = BorderStroke(1.dp, borderColor),
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 54.dp)
@@ -918,30 +960,59 @@ private fun PhoneOutputDeviceRow(
                 modifier = Modifier
                     .size(36.dp)
                     .clip(RoundedCornerShape(10.dp))
-                    .background(if (selected) SignalEmerald.copy(alpha = 0.18f) else StudioRack),
+                    .background(
+                        when {
+                            selected && !device.isConnected -> CueAmber.copy(alpha = 0.2f)
+                            selected -> SignalEmerald.copy(alpha = 0.18f)
+                            else -> StudioRack
+                        }
+                    ),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp))
             }
             Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = device.name,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = when {
+                            selected && !device.isConnected -> CueAmber
+                            selected -> SignalEmerald
+                            else -> StudioInk
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (!device.isConnected) {
+                        Surface(
+                            shape = RoundedCornerShape(99.dp),
+                            color = CueAmber.copy(alpha = 0.18f)
+                        ) {
+                            Text(
+                                text = "Déconnecté",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CueAmber,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
                 Text(
-                    text = device.name,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = if (selected) SignalEmerald else StudioInk,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = typeLabel,
+                    text = if (device.isConnected) typeLabel else "$typeLabel · Mémorisé",
                     style = MaterialTheme.typography.bodySmall,
-                    color = StudioInkMuted
+                    color = if (device.isConnected) StudioInkMuted else CueAmber.copy(alpha = 0.85f)
                 )
             }
             if (selected) {
                 Icon(
                     imageVector = Icons.Filled.CheckCircle,
-                    contentDescription = "Sortie active",
-                    tint = SignalEmerald,
+                    contentDescription = if (device.isConnected) "Sortie active" else "Sortie mémorisée (déconnectée)",
+                    tint = accent,
                     modifier = Modifier.size(20.dp)
                 )
             }

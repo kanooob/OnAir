@@ -2,6 +2,8 @@ package com.example
 
 import com.example.model.AudioSourceType
 import com.example.model.NowPlayingInfo
+import com.example.model.OutputDeviceItem
+import com.example.model.SavedOutputDevice
 import com.example.model.TalkState
 import com.example.model.defaultPresetJingles
 import com.example.radio.AacAdtsEncoder
@@ -10,8 +12,11 @@ import com.example.radio.HttpSecurityUtils
 import com.example.radio.MetadataDeduplicator
 import com.example.radio.MetadataFormatter
 import com.example.radio.MicStateTransitions
+import com.example.radio.OutputDeviceResolver
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.text.SimpleDateFormat
@@ -186,5 +191,110 @@ class OnAirUnitTests {
             val peak = pcm.maxOf { abs(it.toInt()) }
             assertTrue("PCM silent for $effectId (peak=$peak)", peak > 1000)
         }
+    }
+
+    @Test
+    fun outputDeviceResolver_keepsRememberedDeviceWhenDisconnected() {
+        val speaker = OutputDeviceItem(
+            id = 1,
+            name = "Haut-parleur du téléphone",
+            categoryLabel = "Haut-parleur",
+            deviceType = 2,
+            isSpeaker = true
+        )
+        val savedBt = SavedOutputDevice(
+            id = 42,
+            stableKey = "8_jbl flip 5",
+            name = "JBL Flip 5",
+            categoryLabel = "Bluetooth",
+            deviceType = 8,
+            isBluetooth = true
+        )
+
+        val resolved = OutputDeviceResolver.resolve(
+            connected = listOf(speaker),
+            preferred = savedBt,
+            currentSelectedId = 42
+        )
+
+        assertEquals(2, resolved.devices.size)
+        assertEquals(42, resolved.selectedDeviceId)
+        assertNull(resolved.matchedConnectedDevice)
+        val first = resolved.devices.first()
+        assertEquals("JBL Flip 5", first.name)
+        assertFalse(first.isConnected)
+        assertTrue(first.isActive)
+        assertFalse(resolved.devices.last().isActive)
+    }
+
+    @Test
+    fun outputDeviceResolver_reselectsDeviceOnReconnectWithNewId() {
+        val speaker = OutputDeviceItem(
+            id = 1,
+            name = "Haut-parleur du téléphone",
+            categoryLabel = "Haut-parleur",
+            deviceType = 2,
+            isSpeaker = true
+        )
+        val reconnectedBt = OutputDeviceItem(
+            id = 99,
+            name = "JBL Flip 5",
+            categoryLabel = "Bluetooth",
+            deviceType = 8,
+            isBluetooth = true
+        )
+        val savedBt = SavedOutputDevice(
+            id = -1234,
+            stableKey = "8_jbl flip 5",
+            name = "JBL Flip 5",
+            categoryLabel = "Bluetooth",
+            deviceType = 8,
+            isBluetooth = true
+        )
+
+        val resolved = OutputDeviceResolver.resolve(
+            connected = listOf(reconnectedBt, speaker),
+            preferred = savedBt,
+            currentSelectedId = -1234
+        )
+
+        assertEquals(99, resolved.selectedDeviceId)
+        assertNotNull(resolved.matchedConnectedDevice)
+        assertEquals(99, resolved.updatedPreferred?.id)
+        assertTrue(resolved.devices.first { it.id == 99 }.isActive)
+        assertTrue(resolved.devices.first { it.id == 99 }.isConnected)
+        assertFalse(resolved.devices.first { it.id == 1 }.isActive)
+    }
+
+    @Test
+    fun outputDeviceResolver_avoidsIdCollisionAndDoesNotSwitchToOtherBluetooth() {
+        val otherBtWithReusedId = OutputDeviceItem(
+            id = 42,
+            name = "AirPods Pro",
+            categoryLabel = "Bluetooth",
+            deviceType = 8,
+            isBluetooth = true
+        )
+        val savedBt = SavedOutputDevice(
+            id = 42,
+            stableKey = "8_jbl flip 5",
+            name = "JBL Flip 5",
+            categoryLabel = "Bluetooth",
+            deviceType = 8,
+            isBluetooth = true
+        )
+
+        val resolved = OutputDeviceResolver.resolve(
+            connected = listOf(otherBtWithReusedId),
+            preferred = savedBt,
+            currentSelectedId = 42
+        )
+
+        assertNull(resolved.matchedConnectedDevice)
+        val remembered = resolved.devices.first { it.name == "JBL Flip 5" }
+        assertFalse(remembered.isConnected)
+        assertTrue(remembered.isActive)
+        assertTrue(remembered.id < 0)
+        assertFalse(resolved.devices.first { it.name == "AirPods Pro" }.isActive)
     }
 }

@@ -194,12 +194,16 @@ private fun SettingsHomeMenu(
 
     val localLive = state.localServerConnection is ConnectionState.Live
     val iceLive = state.icecastConnection is ConnectionState.Live
-    val activeOutputName = if (!state.settings.phoneOutputEnabled) {
-        "Son tel coupé"
-    } else {
-        state.outputDevices
-            .firstOrNull { state.mixer.enabledOutputDeviceIds.contains(it.id) }
-            ?.name ?: "Sortie auto"
+    val phoneLive = state.isPhoneBroadcastLive
+    val activeOutputDevice = state.outputDevices
+        .firstOrNull { state.mixer.enabledOutputDeviceIds.contains(it.id) }
+        ?: state.outputDevices.firstOrNull { it.isActive }
+    val activeOutputName = when {
+        !state.settings.phoneOutputEnabled -> "Son tel coupé"
+        activeOutputDevice != null && !activeOutputDevice.isConnected -> "${activeOutputDevice.name} (déconnecté)"
+        activeOutputDevice != null -> activeOutputDevice.name
+        state.savedOutputDevice != null -> "${state.savedOutputDevice.name} (déconnecté)"
+        else -> "Sortie auto"
     }
     val activeMicName = state.inputDevices
         .firstOrNull { it.id == state.mixer.selectedMicInputId }
@@ -216,6 +220,7 @@ private fun SettingsHomeMenu(
         val targets = buildList {
             if (state.settings.broadcastLocalWifiEnabled) add("Wi-Fi")
             if (state.settings.broadcastIcecastEnabled) add("Webradio")
+            if (state.settings.phoneOutputEnabled) add("Téléphone")
         }
         if (targets.isNotEmpty()) {
             append(targets.joinToString(" + "))
@@ -265,7 +270,7 @@ private fun SettingsHomeMenu(
                 subtitle = broadcastSummary,
                 icon = Icons.Filled.CellTower,
                 accent = SignalEmerald,
-                badgeLabel = if (localLive || iceLive) "EN DIRECT" else null,
+                badgeLabel = if (localLive || iceLive || phoneLive) "EN DIRECT" else null,
                 onClick = { onSelectSection(SettingsSection.BROADCAST) },
                 testTag = "settings_menu_broadcast"
             )
@@ -549,7 +554,8 @@ internal fun SliderSettingRow(
 internal fun ToggleSettingRow(
     title: String,
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
+    onCheckedChange: (Boolean) -> Unit,
+    testTag: String? = null
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -560,6 +566,7 @@ internal fun ToggleSettingRow(
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
+            modifier = if (testTag != null) Modifier.testTag(testTag) else Modifier,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = StudioObsidian,
                 checkedTrackColor = BroadcastCyan,

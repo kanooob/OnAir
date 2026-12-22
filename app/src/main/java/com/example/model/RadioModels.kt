@@ -123,6 +123,37 @@ data class InputDeviceItem(
     val isActive: Boolean = false
 )
 
+fun outputDeviceStableKey(deviceType: Int, name: String): String =
+    "${deviceType}_${name.trim().lowercase()}"
+
+@Immutable
+data class SavedOutputDevice(
+    val id: Int = -1,
+    val stableKey: String,
+    val name: String,
+    val categoryLabel: String,
+    val deviceType: Int,
+    val isBluetooth: Boolean = false,
+    val isWired: Boolean = false,
+    val isUsb: Boolean = false,
+    val isSpeaker: Boolean = false
+) {
+    fun toDisconnectedItem(displayId: Int, isActive: Boolean): OutputDeviceItem =
+        OutputDeviceItem(
+            id = displayId,
+            name = name,
+            categoryLabel = categoryLabel,
+            deviceType = deviceType,
+            isBluetooth = isBluetooth,
+            isWired = isWired,
+            isUsb = isUsb,
+            isSpeaker = isSpeaker,
+            isActive = isActive,
+            isConnected = false,
+            stableKey = stableKey
+        )
+}
+
 @Immutable
 data class OutputDeviceItem(
     val id: Int,
@@ -133,8 +164,22 @@ data class OutputDeviceItem(
     val isWired: Boolean = false,
     val isUsb: Boolean = false,
     val isSpeaker: Boolean = false,
-    val isActive: Boolean = false
-)
+    val isActive: Boolean = false,
+    val isConnected: Boolean = true,
+    val stableKey: String = outputDeviceStableKey(deviceType, name)
+) {
+    fun toSaved(): SavedOutputDevice = SavedOutputDevice(
+        id = id,
+        stableKey = stableKey,
+        name = name,
+        categoryLabel = categoryLabel,
+        deviceType = deviceType,
+        isBluetooth = isBluetooth,
+        isWired = isWired,
+        isUsb = isUsb,
+        isSpeaker = isSpeaker
+    )
+}
 
 @Immutable
 data class MusicFolderItem(
@@ -388,10 +433,12 @@ data class RadioUiState(
     val inputDevices: List<InputDeviceItem> = emptyList(),
     val outputDevices: List<OutputDeviceItem> = emptyList(),
     val selectedOutputDeviceId: Int? = null,
+    val savedOutputDevice: SavedOutputDevice? = null,
     val icecastConfig: IcecastConfig = IcecastConfig(),
     val localServerConfig: LocalServerConfig = LocalServerConfig(),
     val icecastConnection: ConnectionState = ConnectionState.Disconnected,
     val localServerConnection: ConnectionState = ConnectionState.Disconnected,
+    val isPhoneBroadcastLive: Boolean = false,
     val isMasterOnAir: Boolean = false,
     val telemetry: BroadcastTelemetry = BroadcastTelemetry(),
     val settings: RadioSettings = RadioSettings(),

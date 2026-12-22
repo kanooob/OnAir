@@ -120,7 +120,8 @@ fun StudioScreen(
     modifier: Modifier = Modifier
 ) {
     val isBroadcasting = state.icecastConnection is ConnectionState.Live ||
-        state.localServerConnection is ConnectionState.Live
+        state.localServerConnection is ConnectionState.Live ||
+        state.isPhoneBroadcastLive
     val isConnecting = state.icecastConnection is ConnectionState.Connecting ||
         state.localServerConnection is ConnectionState.Connecting
     val isLive = isBroadcasting || state.talkState == TalkState.LIVE_MIC

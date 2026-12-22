@@ -19,9 +19,11 @@ import com.example.model.PrompterConfig
 import com.example.model.PrompterSourceMode
 import com.example.model.PrompterTextTone
 import com.example.model.RadioSettings
+import com.example.model.SavedOutputDevice
 import com.example.model.TalkMode
 import com.example.model.defaultPresetJingles
 import com.example.model.defaultPresetStreams
+import com.example.model.outputDeviceStableKey
 import com.example.radio.MetadataFormatter
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -41,7 +43,8 @@ data class PersistedRadioState(
     val jingles: List<JingleItem> = defaultPresetJingles(),
     val lastSource: AudioSourceType = AudioSourceType.LOCAL_FILES,
     val talkMode: TalkMode = TalkMode.VOICE_OVER,
-    val prompter: PrompterConfig = PrompterConfig()
+    val prompter: PrompterConfig = PrompterConfig(),
+    val savedOutputDevice: SavedOutputDevice? = null
 )
 
 class RadioPreferencesRepository(private val context: Context) {
@@ -111,6 +114,7 @@ class RadioPreferencesRepository(private val context: Context) {
         val JINGLES_JSON = stringPreferencesKey("jingles_json")
         val LAST_SOURCE = stringPreferencesKey("last_source")
         val TALK_MODE = stringPreferencesKey("talk_mode")
+        val SAVED_OUTPUT_DEVICE_JSON = stringPreferencesKey("saved_output_device_json")
     }
 
     suspend fun migrateLegacySecretsIfNeeded() {
@@ -233,6 +237,8 @@ class RadioPreferencesRepository(private val context: Context) {
             authToken = secretStore.getPrompterToken()
         )
 
+        val savedOutputDevice = prefs[Keys.SAVED_OUTPUT_DEVICE_JSON]?.let { decodeSavedOutputDevice(it) }
+
         PersistedRadioState(
             icecastConfig = icecast,
             localServerConfig = localServer,
@@ -244,7 +250,8 @@ class RadioPreferencesRepository(private val context: Context) {
             jingles = jingles,
             lastSource = lastSource,
             talkMode = talkMode,
-            prompter = prompter
+            prompter = prompter,
+            savedOutputDevice = savedOutputDevice
         )
     }
 
@@ -362,6 +369,50 @@ class RadioPreferencesRepository(private val context: Context) {
             prefs[Keys.PROMPTER_REQUIRE_AUTH] = config.requireAuth
         }
     }
+
+    suspend fun savePreferredOutputDevice(device: SavedOutputDevice?) {
+        context.radioDataStore.edit { prefs ->
+            if (device == null) {
+                prefs.remove(Keys.SAVED_OUTPUT_DEVICE_JSON)
+            } else {
+                prefs[Keys.SAVED_OUTPUT_DEVICE_JSON] = encodeSavedOutputDevice(device)
+            }
+        }
+    }
+
+    private fun encodeSavedOutputDevice(device: SavedOutputDevice): String =
+        JSONObject()
+            .put("id", device.id)
+            .put("stableKey", device.stableKey)
+            .put("name", device.name)
+            .put("categoryLabel", device.categoryLabel)
+            .put("deviceType", device.deviceType)
+            .put("isBluetooth", device.isBluetooth)
+            .put("isWired", device.isWired)
+            .put("isUsb", device.isUsb)
+            .put("isSpeaker", device.isSpeaker)
+            .toString()
+
+    private fun decodeSavedOutputDevice(json: String): SavedOutputDevice? = runCatching {
+        val o = JSONObject(json)
+        val name = o.optString("name", "").trim()
+        val deviceType = o.optInt("deviceType", -1)
+        if (name.isBlank() || deviceType < 0) return@runCatching null
+        val stableKey = o.optString("stableKey", "").ifBlank {
+            outputDeviceStableKey(deviceType, name)
+        }
+        SavedOutputDevice(
+            id = o.optInt("id", -1),
+            stableKey = stableKey,
+            name = name,
+            categoryLabel = o.optString("categoryLabel", "Sortie"),
+            deviceType = deviceType,
+            isBluetooth = o.optBoolean("isBluetooth", false),
+            isWired = o.optBoolean("isWired", false),
+            isUsb = o.optBoolean("isUsb", false),
+            isSpeaker = o.optBoolean("isSpeaker", false)
+        )
+    }.getOrNull()
 
     private fun encodeJingles(jingles: List<JingleItem>): String {
         val arr = JSONArray()

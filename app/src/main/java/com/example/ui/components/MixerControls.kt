@@ -60,6 +60,7 @@ import com.example.model.InputDeviceItem
 import com.example.model.MixerState
 import com.example.model.OutputDeviceItem
 import com.example.ui.theme.BroadcastCyan
+import com.example.ui.theme.CueAmber
 import com.example.ui.theme.OnAirCrimson
 import com.example.ui.theme.SignalEmerald
 import com.example.ui.theme.StudioHairline
@@ -266,10 +267,16 @@ fun BroadcastOutputsDropdownField(
 
     val summary = when (selectedNames.size) {
         0 -> "Choisir une sortie"
-        1 -> selectedDevice?.name ?: selectedNames.first()
+        1 -> when {
+            selectedDevice != null && !selectedDevice.isConnected -> "${selectedDevice.name} (déconnecté)"
+            selectedDevice != null -> selectedDevice.name
+            else -> selectedNames.first()
+        }
         else -> selectedNames.joinToString(" + ")
     }
     val hint = when {
+        selectedDevice != null && !selectedDevice.isConnected ->
+            "Périphérique mémorisé · Déconnecté (repris à la reconnexion)"
         selectedDevice != null && (mixer.webRadioOutputEnabled || mixer.localWifiOutputEnabled) ->
             "Écoute locale : ${selectedDevice.name} · Diffusion réseau active"
         selectedDevice != null -> "Écoute locale uniquement (1 appareil à la fois)"
@@ -319,16 +326,36 @@ fun BroadcastOutputsDropdownField(
                                     else -> Icons.Filled.Speaker
                                 },
                                 contentDescription = null,
-                                tint = if (selected) SignalEmerald else StudioInkMuted,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(dev.name, color = StudioInk, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(dev.categoryLabel, color = StudioInkSubtle, style = MaterialTheme.typography.bodySmall)
-                            }
-                            if (selected) {
-                                Icon(Icons.Filled.Check, contentDescription = "Sélectionnée", tint = SignalEmerald, modifier = Modifier.size(18.dp))
-                            }
+                                    tint = when {
+                                        selected && !dev.isConnected -> CueAmber
+                                        selected -> SignalEmerald
+                                        !dev.isConnected -> CueAmber.copy(alpha = 0.85f)
+                                        else -> StudioInkMuted
+                                    },
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        dev.name,
+                                        color = if (selected && !dev.isConnected) CueAmber else StudioInk,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        if (dev.isConnected) dev.categoryLabel else "${dev.categoryLabel} · Déconnecté",
+                                        color = if (dev.isConnected) StudioInkSubtle else CueAmber,
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                                if (selected) {
+                                    Icon(
+                                        Icons.Filled.Check,
+                                        contentDescription = if (dev.isConnected) "Sélectionnée" else "Mémorisée (déconnectée)",
+                                        tint = if (dev.isConnected) SignalEmerald else CueAmber,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
                         }
                     },
                     onClick = { onToggleOutputDevice(dev.id) }

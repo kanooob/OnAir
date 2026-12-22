@@ -11,9 +11,90 @@ import android.os.Looper
 import android.provider.Settings
 import com.example.model.InputDeviceItem
 import com.example.model.OutputDeviceItem
+import com.example.model.SavedOutputDevice
+import com.example.model.outputDeviceStableKey
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+
+data class ResolvedOutputs(
+    val devices: List<OutputDeviceItem>,
+    val selectedDeviceId: Int?,
+    val matchedConnectedDevice: OutputDeviceItem?,
+    val updatedPreferred: SavedOutputDevice?
+)
+
+/**
+ * Pure helper that reconciles currently connected output devices with the user's
+ * remembered preference so a disconnected device remains selected and automatically
+ * re-attaches when reconnected (even if Android assigns a new AudioDeviceInfo id).
+ */
+object OutputDeviceResolver {
+    private const val DISCONNECTED_ID_BASE = -1000
+
+    fun disconnectedIdFor(stableKey: String): Int =
+        DISCONNECTED_ID_BASE - (stableKey.hashCode() and 0x7FFF)
+
+    fun resolve(
+        connected: List<OutputDeviceItem>,
+        preferred: SavedOutputDevice?,
+        currentSelectedId: Int?
+    ): ResolvedOutputs {
+        if (preferred != null) {
+            val matched = findMatch(connected, preferred)
+            if (matched != null) {
+                return ResolvedOutputs(
+                    devices = connected.map { it.copy(isActive = it.id == matched.id, isConnected = true) },
+                    selectedDeviceId = matched.id,
+                    matchedConnectedDevice = matched,
+                    updatedPreferred = matched.toSaved()
+                )
+            }
+
+            val usedIds = connected.map { it.id }.toSet()
+            val rememberedId = if (preferred.id > 0 && preferred.id !in usedIds) {
+                preferred.id
+            } else {
+                disconnectedIdFor(preferred.stableKey)
+            }
+            val disconnectedItem = preferred.toDisconnectedItem(
+                displayId = rememberedId,
+                isActive = true
+            )
+            return ResolvedOutputs(
+                devices = listOf(disconnectedItem) + connected.map {
+                    it.copy(isActive = false, isConnected = true)
+                },
+                selectedDeviceId = rememberedId,
+                matchedConnectedDevice = null,
+                updatedPreferred = preferred.copy(id = rememberedId)
+            )
+        }
+
+        val fallbackSelected = when {
+            currentSelectedId != null && connected.any { it.id == currentSelectedId } -> currentSelectedId
+            connected.isNotEmpty() -> connected.first().id
+            else -> null
+        }
+        return ResolvedOutputs(
+            devices = connected.map { it.copy(isActive = it.id == fallbackSelected, isConnected = true) },
+            selectedDeviceId = fallbackSelected,
+            matchedConnectedDevice = connected.firstOrNull { it.id == fallbackSelected },
+            updatedPreferred = null
+        )
+    }
+
+    private fun findMatch(
+        connected: List<OutputDeviceItem>,
+        preferred: SavedOutputDevice
+    ): OutputDeviceItem? {
+        connected.firstOrNull { it.stableKey == preferred.stableKey }?.let { return it }
+        if (preferred.isSpeaker) {
+            connected.firstOrNull { it.isSpeaker }?.let { return it }
+        }
+        return null
+    }
+}
 
 /**
  * Discovers and monitors BOTH input microphones and output devices
@@ -34,6 +115,9 @@ class AudioRoutingManager(private val context: Context) {
 
     private val _selectedDeviceId = MutableStateFlow<Int?>(null)
     val selectedDeviceId: StateFlow<Int?> = _selectedDeviceId.asStateFlow()
+
+    private var preferredOutput: SavedOutputDevice? = null
+    private var lastRoutedConnectedId: Int? = null
 
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
@@ -58,6 +142,13 @@ class AudioRoutingManager(private val context: Context) {
         refreshInputs()
         refreshOutputs()
     }
+
+    fun setPreferredOutput(saved: SavedOutputDevice?) {
+        preferredOutput = saved
+        refreshOutputs()
+    }
+
+    fun getPreferredOutput(): SavedOutputDevice? = preferredOutput
 
     private fun refreshInputs() {
         val rawInputs = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
@@ -202,7 +293,9 @@ class AudioRoutingManager(private val context: Context) {
                 isWired = isWired,
                 isUsb = isUsb,
                 isSpeaker = isSpeaker,
-                isActive = info.id == currentSelected
+                isActive = info.id == currentSelected,
+                isConnected = true,
+                stableKey = outputDeviceStableKey(info.type, friendlyName)
             )
         }.sortedWith(
             compareByDescending<OutputDeviceItem> { it.isBluetooth }
@@ -211,14 +304,25 @@ class AudioRoutingManager(private val context: Context) {
                 .thenByDescending { it.isSpeaker }
         )
 
-        val fallbackSelected = when {
-            currentSelected != null && mapped.any { it.id == currentSelected } -> currentSelected
-            mapped.isNotEmpty() -> mapped.first().id
-            else -> null
+        val resolved = OutputDeviceResolver.resolve(
+            connected = mapped,
+            preferred = preferredOutput,
+            currentSelectedId = currentSelected
+        )
+
+        if (preferredOutput != null) {
+            preferredOutput = resolved.updatedPreferred
+        }
+        val matched = resolved.matchedConnectedDevice
+        if (preferredOutput != null && matched != null && matched.id != lastRoutedConnectedId) {
+            lastRoutedConnectedId = matched.id
+            applyCommunicationDevice(getAudioDeviceInfo(matched.id))
+        } else if (preferredOutput != null && matched == null) {
+            lastRoutedConnectedId = null
         }
 
-        _selectedDeviceId.value = fallbackSelected
-        _devices.value = mapped.map { it.copy(isActive = it.id == fallbackSelected) }
+        _selectedDeviceId.value = resolved.selectedDeviceId
+        _devices.value = resolved.devices
     }
 
     fun selectInputDevice(deviceId: Int): AudioDeviceInfo? {
@@ -228,10 +332,30 @@ class AudioRoutingManager(private val context: Context) {
     }
 
     fun selectDevice(deviceId: Int): AudioDeviceInfo? {
-        _selectedDeviceId.value = deviceId
-        val targetInfo = getAudioDeviceInfo(deviceId)
-        _devices.value = _devices.value.map { it.copy(isActive = it.id == deviceId) }
+        val currentItem = _devices.value.firstOrNull { it.id == deviceId }
+        if (currentItem != null && !currentItem.isConnected) {
+            preferredOutput = currentItem.toSaved()
+            lastRoutedConnectedId = null
+            _selectedDeviceId.value = deviceId
+            _devices.value = _devices.value.map { it.copy(isActive = it.id == deviceId) }
+            return null
+        }
 
+        val targetInfo = getAudioDeviceInfo(deviceId)
+        if (currentItem != null) {
+            preferredOutput = currentItem.toSaved()
+        }
+        lastRoutedConnectedId = targetInfo?.id
+        _selectedDeviceId.value = deviceId
+        _devices.value = _devices.value
+            .filter { it.isConnected || it.id == deviceId }
+            .map { it.copy(isActive = it.id == deviceId) }
+
+        applyCommunicationDevice(targetInfo)
+        return targetInfo
+    }
+
+    private fun applyCommunicationDevice(targetInfo: AudioDeviceInfo?) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && targetInfo != null) {
             runCatching {
                 if (targetInfo.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
@@ -244,7 +368,6 @@ class AudioRoutingManager(private val context: Context) {
                 }
             }
         }
-        return targetInfo
     }
 
     fun getInputDeviceInfo(deviceId: Int?): AudioDeviceInfo? {
@@ -254,7 +377,7 @@ class AudioRoutingManager(private val context: Context) {
     }
 
     fun getAudioDeviceInfo(deviceId: Int?): AudioDeviceInfo? {
-        if (deviceId == null) return null
+        if (deviceId == null || deviceId < 0) return null
         return audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
             .firstOrNull { it.id == deviceId }
     }

@@ -76,6 +76,8 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     private var lastMetadataSent: String = ""
     private val prompterMsgId = AtomicLong(1L)
     private var lastPolledRawPrompterText: String? = null
+    private var lastPreferredKey: String? = null
+    private var lastPreferredConnected: Boolean? = null
 
     init {
         engines.onExternalRelayMetadata = { title, artist ->
@@ -119,6 +121,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         talkState = TalkState.IDLE,
                         isVoiceOverActive = false,
+                        isPhoneBroadcastLive = false,
                         isMasterOnAir = false
                     )
                 }
@@ -133,17 +136,34 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.migrateLegacySecretsIfNeeded()
             val saved = repository.stateFlow.first()
+            val savedOut = saved.savedOutputDevice
+            if (savedOut != null) {
+                lastPreferredKey = savedOut.stableKey
+                routingManager.setPreferredOutput(savedOut)
+            }
             val iceLive = streamEngine.icecastState.value is ConnectionState.Live
             val localLive = streamEngine.localServerState.value is ConnectionState.Live
+            val resolvedOutId = routingManager.selectedDeviceId.value
+            val resolvedOutDevices = routingManager.devices.value
+            val resolvedPreferred = routingManager.getPreferredOutput() ?: savedOut
+            if (resolvedPreferred != null) {
+                lastPreferredKey = resolvedPreferred.stableKey
+                lastPreferredConnected = resolvedOutDevices
+                    .firstOrNull { it.id == resolvedOutId }
+                    ?.isConnected
+            }
             _uiState.update { state ->
-                val defaultOutSet = state.selectedOutputDeviceId?.let { setOf(it) } ?: emptySet()
+                val defaultOutSet = (resolvedOutId ?: state.selectedOutputDeviceId)?.let { setOf(it) } ?: emptySet()
                 state.copy(
                     icecastConfig = saved.icecastConfig,
                     localServerConfig = saved.localServerConfig,
                     settings = saved.settings,
+                    outputDevices = if (resolvedOutDevices.isNotEmpty()) resolvedOutDevices else state.outputDevices,
+                    selectedOutputDeviceId = resolvedOutId ?: state.selectedOutputDeviceId,
+                    savedOutputDevice = resolvedPreferred,
                     mixer = saved.mixer.copy(
                         selectedMicInputId = state.inputDevices.firstOrNull { it.isActive }?.id,
-                        enabledOutputDeviceIds = if (saved.mixer.enabledOutputDeviceIds.isEmpty()) defaultOutSet else saved.mixer.enabledOutputDeviceIds,
+                        enabledOutputDeviceIds = if (saved.settings.phoneOutputEnabled) defaultOutSet else emptySet(),
                         webRadioOutputEnabled = iceLive,
                         localWifiOutputEnabled = localLive
                     ),
@@ -194,18 +214,41 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             routingManager.devices.collect { devices ->
                 val activeId = routingManager.selectedDeviceId.value
+                val remembered = routingManager.getPreferredOutput()
+                val activeItem = devices.firstOrNull { it.id == activeId }
+
+                if (remembered != null && activeItem != null) {
+                    val prevKey = lastPreferredKey
+                    val prevConnected = lastPreferredConnected
+                    if (prevKey == remembered.stableKey && prevConnected != null && prevConnected != activeItem.isConnected) {
+                        if (activeItem.isConnected) {
+                            showBanner("Sortie « ${activeItem.name} » reconnectée")
+                        } else {
+                            showBanner("Sortie « ${activeItem.name} » déconnectée (mémorisée)")
+                        }
+                    }
+                    lastPreferredKey = remembered.stableKey
+                    lastPreferredConnected = activeItem.isConnected
+                }
+
                 _uiState.update { state ->
+                    val effectiveRemembered = remembered ?: state.savedOutputDevice
                     val validEnabled = if (state.settings.phoneOutputEnabled) {
-                        state.mixer.enabledOutputDeviceIds
-                            .filter { id -> devices.any { it.id == id } }
-                            .toSet()
-                            .ifEmpty { activeId?.let { setOf(it) } ?: emptySet() }
+                        if (activeId != null && devices.any { it.id == activeId }) {
+                            setOf(activeId)
+                        } else {
+                            state.mixer.enabledOutputDeviceIds
+                                .filter { id -> devices.any { it.id == id } }
+                                .toSet()
+                                .ifEmpty { activeId?.let { setOf(it) } ?: emptySet() }
+                        }
                     } else {
                         emptySet()
                     }
                     state.copy(
                         outputDevices = devices,
                         selectedOutputDeviceId = activeId,
+                        savedOutputDevice = effectiveRemembered,
                         mixer = state.mixer.copy(enabledOutputDeviceIds = validEnabled)
                     )
                 }
@@ -307,7 +350,9 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             streamEngine.icecastState.collect { st ->
                 _uiState.update { current ->
-                    val onAir = st is ConnectionState.Live || current.localServerConnection is ConnectionState.Live
+                    val onAir = st is ConnectionState.Live ||
+                        current.localServerConnection is ConnectionState.Live ||
+                        current.isPhoneBroadcastLive
                     current.copy(
                         icecastConnection = st,
                         isMasterOnAir = onAir,
@@ -322,7 +367,9 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             streamEngine.localServerState.collect { st ->
                 _uiState.update { current ->
-                    val onAir = st is ConnectionState.Live || current.icecastConnection is ConnectionState.Live
+                    val onAir = st is ConnectionState.Live ||
+                        current.icecastConnection is ConnectionState.Live ||
+                        current.isPhoneBroadcastLive
                     current.copy(
                         localServerConnection = st,
                         isMasterOnAir = onAir,
@@ -538,55 +585,107 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setPhoneOutputEnabled(enabled: Boolean) {
-        val nextSettings = _uiState.value.settings.copy(phoneOutputEnabled = enabled)
-        val devices = _uiState.value.outputDevices
-        val fallbackId = _uiState.value.selectedOutputDeviceId ?: devices.firstOrNull()?.id
+        val currentState = _uiState.value
+        val nextSettings = currentState.settings.copy(phoneOutputEnabled = enabled)
+        val devices = currentState.outputDevices
+        val targetId = currentState.selectedOutputDeviceId ?: devices.firstOrNull()?.id
         val nextSet = if (enabled) {
-            _uiState.value.mixer.enabledOutputDeviceIds
-                .ifEmpty { fallbackId?.let { setOf(it) } ?: emptySet() }
+            targetId?.let { setOf(it) } ?: emptySet()
         } else {
             emptySet()
         }
-        val info = nextSet.firstOrNull()?.let { routingManager.selectDevice(it) }
-        playerEngine.setPreferredOutputDevice(info)
-        externalStreamRelay.setPreferredOutputDevice(info)
-        jingleEngine.setPreferredOutputDevice(info)
+        val info = if (enabled) {
+            targetId?.let { routingManager.getAudioDeviceInfo(it) }
+        } else {
+            null
+        }
+        if (enabled) {
+            playerEngine.setPreferredOutputDevice(info)
+            externalStreamRelay.setPreferredOutputDevice(info)
+            jingleEngine.setPreferredOutputDevice(info)
+        }
+
+        val networkLive = currentState.icecastConnection is ConnectionState.Live ||
+            currentState.localServerConnection is ConnectionState.Live
+        val nextPhoneLive = if (enabled) currentState.isPhoneBroadcastLive else false
+        val nextOnAir = networkLive || nextPhoneLive
 
         _uiState.update {
             it.copy(
                 settings = nextSettings,
+                isPhoneBroadcastLive = nextPhoneLive,
+                isMasterOnAir = nextOnAir,
                 mixer = it.mixer.copy(enabledOutputDeviceIds = nextSet)
             )
         }
         applyMixerToEngines()
-        viewModelScope.launch { repository.saveSettings(nextSettings) }
-        showBanner(if (enabled) "Sortie du téléphone activée" else "Sortie du téléphone désactivée")
-    }
-
-    fun toggleOutputDeviceInMixer(deviceId: Int) {
-        val current = _uiState.value.mixer.enabledOutputDeviceIds
-        val disabling = current.contains(deviceId) && _uiState.value.settings.phoneOutputEnabled
-        val nextSet = if (disabling) emptySet() else setOf(deviceId)
-        val nextSettings = _uiState.value.settings.copy(phoneOutputEnabled = !disabling)
-        val activeTarget = nextSet.firstOrNull()
-        val info = activeTarget?.let { routingManager.selectDevice(it) }
-        playerEngine.setPreferredOutputDevice(info)
-        externalStreamRelay.setPreferredOutputDevice(info)
-        jingleEngine.setPreferredOutputDevice(info)
-        _uiState.update {
-            it.copy(
-                settings = nextSettings,
-                mixer = it.mixer.copy(enabledOutputDeviceIds = nextSet)
-            )
-        }
-        applyMixerToEngines()
+        if (!enabled) stopServiceIfIdle()
         viewModelScope.launch {
             repository.saveSettings(nextSettings)
             repository.saveMixer(_uiState.value.mixer)
         }
-        val name = _uiState.value.outputDevices.firstOrNull { it.id == deviceId }?.name ?: "Sortie audio"
-        val verb = if (nextSet.contains(deviceId)) "sélectionnée" else "désactivée"
-        showBanner("Sortie « $name » $verb")
+        val rememberedName = devices.firstOrNull { it.id == targetId }?.name
+            ?: currentState.savedOutputDevice?.name
+        val msg = when {
+            enabled && rememberedName != null && info == null && devices.firstOrNull { it.id == targetId }?.isConnected == false ->
+                "Sortie du téléphone activée ($rememberedName déconnecté, mémorisé)"
+            enabled -> "Sortie du téléphone activée"
+            else -> "Sortie du téléphone désactivée"
+        }
+        showBanner(msg)
+    }
+
+    fun toggleOutputDeviceInMixer(deviceId: Int) {
+        val currentState = _uiState.value
+        val current = currentState.mixer.enabledOutputDeviceIds
+        val clickedItem = currentState.outputDevices.firstOrNull { it.id == deviceId }
+        val disabling = current.contains(deviceId) && currentState.settings.phoneOutputEnabled
+        val nextSet = if (disabling) emptySet() else setOf(deviceId)
+        val nextSettings = currentState.settings.copy(phoneOutputEnabled = !disabling)
+        val info = if (!disabling) {
+            routingManager.selectDevice(deviceId)
+        } else {
+            null
+        }
+        val updatedSaved = routingManager.getPreferredOutput() ?: currentState.savedOutputDevice
+        if (!disabling && updatedSaved != null) {
+            lastPreferredKey = updatedSaved.stableKey
+            lastPreferredConnected = clickedItem?.isConnected ?: (info != null)
+        }
+        if (!disabling) {
+            playerEngine.setPreferredOutputDevice(info)
+            externalStreamRelay.setPreferredOutputDevice(info)
+            jingleEngine.setPreferredOutputDevice(info)
+        }
+        val networkLive = currentState.icecastConnection is ConnectionState.Live ||
+            currentState.localServerConnection is ConnectionState.Live
+        val nextPhoneLive = if (disabling) false else currentState.isPhoneBroadcastLive
+        _uiState.update {
+            it.copy(
+                settings = nextSettings,
+                savedOutputDevice = updatedSaved,
+                selectedOutputDeviceId = if (disabling) it.selectedOutputDeviceId else deviceId,
+                isPhoneBroadcastLive = nextPhoneLive,
+                isMasterOnAir = networkLive || nextPhoneLive,
+                mixer = it.mixer.copy(enabledOutputDeviceIds = nextSet)
+            )
+        }
+        applyMixerToEngines()
+        if (disabling) stopServiceIfIdle()
+        viewModelScope.launch {
+            repository.saveSettings(nextSettings)
+            repository.saveMixer(_uiState.value.mixer)
+            if (!disabling) {
+                repository.savePreferredOutputDevice(updatedSaved)
+            }
+        }
+        val name = clickedItem?.name ?: updatedSaved?.name ?: "Sortie audio"
+        val message = when {
+            disabling -> "Sortie « $name » désactivée (mémorisée)"
+            clickedItem != null && !clickedItem.isConnected -> "Sortie « $name » mémorisée (déconnectée)"
+            else -> "Sortie « $name » sélectionnée"
+        }
+        showBanner(message)
     }
 
     fun toggleWebRadioOutputInMixer() {
@@ -607,10 +706,17 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
             state.icecastConnection is ConnectionState.Connecting
         val localActive = state.localServerConnection is ConnectionState.Live ||
             state.localServerConnection is ConnectionState.Connecting
+        val phoneActive = state.isPhoneBroadcastLive
 
-        if (iceActive || localActive) {
+        if (iceActive || localActive || phoneActive) {
             streamEngine.stopIcecast()
             streamEngine.stopLocalServer()
+            _uiState.update {
+                it.copy(
+                    isPhoneBroadcastLive = false,
+                    isMasterOnAir = false
+                )
+            }
             updateMixer { it.copy(webRadioOutputEnabled = false, localWifiOutputEnabled = false) }
             stopServiceIfIdle()
             showBanner("Diffusion arrêtée")
@@ -619,19 +725,21 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
 
         val wantLocal = state.settings.broadcastLocalWifiEnabled
         val wantIce = state.settings.broadcastIcecastEnabled
+        val wantPhone = state.settings.phoneOutputEnabled
         val hasIcecastHost = state.icecastConfig.host.isNotBlank()
 
-        if (!wantLocal && !wantIce) {
+        if (!wantLocal && !wantIce && !wantPhone) {
             showBanner("Sélectionnez une sortie dans Réglages > Diffusion")
             return
         }
-        if (wantIce && !hasIcecastHost && !wantLocal) {
+        if (wantIce && !hasIcecastHost && !wantLocal && !wantPhone) {
             showBanner("Configurez l'adresse du serveur Icecast dans Réglages > Diffusion")
             return
         }
 
         val startLocal = wantLocal
         val startIce = wantIce && hasIcecastHost
+        val startPhone = wantPhone
 
         if (startLocal) {
             updateMixer { it.copy(localWifiOutputEnabled = true) }
@@ -641,13 +749,20 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
             updateMixer { it.copy(webRadioOutputEnabled = true) }
             streamEngine.startIcecast(state.icecastConfig)
         }
+        if (startPhone) {
+            _uiState.update { it.copy(isPhoneBroadcastLive = true, isMasterOnAir = true) }
+            applyMixerToEngines()
+        }
         startForegroundService()
 
+        val startedLabels = buildList {
+            if (startLocal) add("Wi-Fi")
+            if (startIce) add("Webradio")
+            if (startPhone) add("Téléphone")
+        }
         val message = when {
-            startLocal && startIce -> "Diffusion lancée (Wi-Fi + Webradio)"
-            startIce -> "Diffusion webradio lancée"
-            wantIce && !hasIcecastHost -> "Wi-Fi lancé (Icecast non configuré)"
-            else -> "Diffusion Wi-Fi lancée"
+            wantIce && !hasIcecastHost -> "Diffusion lancée (${startedLabels.joinToString(" + ")}) — Icecast non configuré"
+            else -> "Diffusion lancée (${startedLabels.joinToString(" + ")})"
         }
         showBanner(message)
     }
@@ -1402,6 +1517,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 talkState = TalkState.IDLE,
                 isVoiceOverActive = false,
+                isPhoneBroadcastLive = false,
                 isMasterOnAir = false,
                 mixer = it.mixer.copy(webRadioOutputEnabled = false, localWifiOutputEnabled = false)
             )
@@ -1635,6 +1751,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         val state = _uiState.value
         val actuallyLive = state.icecastConnection is ConnectionState.Live ||
             state.localServerConnection is ConnectionState.Live ||
+            state.isPhoneBroadcastLive ||
             state.talkState == TalkState.LIVE_MIC
         val subtitle = state.telemetry.formattedMetadata.ifBlank {
             if (state.talkState == TalkState.LIVE_MIC) "Micro ouvert" else state.nowPlaying.title
@@ -1649,7 +1766,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun updateForegroundServiceNotification() {
         val state = _uiState.value
-        if (state.isMasterOnAir || state.talkState == TalkState.LIVE_MIC) {
+        if (state.isMasterOnAir || state.isPhoneBroadcastLive || state.talkState == TalkState.LIVE_MIC) {
             startForegroundService()
         }
     }
@@ -1660,6 +1777,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
             state.icecastConnection !is ConnectionState.Connecting &&
             state.localServerConnection !is ConnectionState.Live &&
             state.localServerConnection !is ConnectionState.Connecting &&
+            !state.isPhoneBroadcastLive &&
             state.talkState != TalkState.LIVE_MIC
         ) {
             RadioBroadcastService.stop(appContext)
