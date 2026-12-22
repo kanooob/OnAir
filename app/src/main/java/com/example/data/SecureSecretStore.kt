@@ -24,6 +24,7 @@ class SecureSecretStore(context: Context) {
         private const val GCM_TAG_BITS = 128
         private const val KEY_ICECAST_PASSWORD_CT = "icecast_password_ct"
         private const val KEY_LOCAL_SERVER_TOKEN_CT = "local_server_token_ct"
+        private const val KEY_PROMPTER_TOKEN_CT = "prompter_token_ct"
     }
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -39,6 +40,12 @@ class SecureSecretStore(context: Context) {
     }
 
     fun getLocalServerToken(): String = readSecret(KEY_LOCAL_SERVER_TOKEN_CT)
+
+    fun savePrompterToken(plain: String) {
+        saveSecret(KEY_PROMPTER_TOKEN_CT, plain)
+    }
+
+    fun getPrompterToken(): String = readSecret(KEY_PROMPTER_TOKEN_CT)
 
     private fun saveSecret(key: String, plain: String) {
         if (plain.isEmpty()) {

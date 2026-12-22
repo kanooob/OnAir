@@ -25,12 +25,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Flip
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -62,10 +66,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -88,6 +95,7 @@ import com.example.ui.theme.StudioObsidian
 import com.example.ui.theme.StudioRack
 import com.example.ui.theme.StudioRackElevated
 import kotlinx.coroutines.launch
+import java.security.SecureRandom
 import kotlin.math.roundToInt
 
 /**
@@ -98,9 +106,11 @@ fun PrompterFullscreenDialog(
     config: PrompterConfig,
     networkState: PrompterNetworkState,
     onUpdateConfig: (PrompterConfig) -> Unit,
+    onAdvanceQueue: () -> Unit,
     onOpenSettings: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val queue = networkState.messages
     val displayedText = if (config.sourceMode == PrompterSourceMode.LOCAL) {
         config.localText
     } else {
@@ -110,8 +120,25 @@ fun PrompterFullscreenDialog(
     val scrollState = rememberScrollState()
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
+    val headId = queue.firstOrNull()?.id ?: -1L
+    var firstItemHeightPx by remember(headId) { mutableIntStateOf(0) }
+    var lastPoppedHeadId by remember { mutableStateOf(-1L) }
 
-    LaunchedEffect(isScrolling, config.scrollSpeedPxPerSec, displayedText) {
+    LaunchedEffect(scrollState.value, firstItemHeightPx, queue.size, headId, config.sourceMode) {
+        if (config.sourceMode == PrompterSourceMode.NETWORK &&
+            queue.size > 1 &&
+            firstItemHeightPx > 0 &&
+            headId != lastPoppedHeadId &&
+            scrollState.value >= firstItemHeightPx
+        ) {
+            val offsetToTrim = firstItemHeightPx
+            lastPoppedHeadId = headId
+            onAdvanceQueue()
+            scrollState.scrollTo((scrollState.value - offsetToTrim).coerceAtLeast(0))
+        }
+    }
+
+    LaunchedEffect(isScrolling, config.scrollSpeedPxPerSec, displayedText.isNotBlank()) {
         if (!isScrolling || config.scrollSpeedPxPerSec <= 0f || displayedText.isBlank()) return@LaunchedEffect
         var lastNanos = 0L
         var carry = 0f
@@ -125,7 +152,7 @@ fun PrompterFullscreenDialog(
                     if (intDelta > 0) {
                         val next = (scrollState.value + intDelta).coerceAtMost(scrollState.maxValue)
                         scrollState.dispatchRawDelta(intDelta.toFloat())
-                        if (next >= scrollState.maxValue && scrollState.maxValue > 0) {
+                        if (next >= scrollState.maxValue && scrollState.maxValue > 0 && queue.size <= 1) {
                             isScrolling = false
                         }
                     }
@@ -241,6 +268,51 @@ fun PrompterFullscreenDialog(
                                 textAlign = TextAlign.Center,
                                 modifier = Modifier.fillMaxWidth()
                             )
+                        } else if (config.sourceMode == PrompterSourceMode.NETWORK && queue.isNotEmpty()) {
+                            queue.forEachIndexed { idx, item ->
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .then(
+                                            if (idx == 0) {
+                                                Modifier.onSizeChanged { sz -> firstItemHeightPx = sz.height }
+                                            } else Modifier
+                                        )
+                                ) {
+                                    if (idx > 0) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(top = 24.dp, bottom = 14.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            HorizontalDivider(
+                                                color = BroadcastCyan.copy(alpha = 0.45f),
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            Text(
+                                                text = "À SUIVRE · ${item.receivedAt}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = BroadcastCyan
+                                            )
+                                            HorizontalDivider(
+                                                color = BroadcastCyan.copy(alpha = 0.45f),
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = item.text,
+                                        color = if (idx == 0) prompterToneColor(config.textTone) else prompterToneColor(config.textTone).copy(alpha = 0.82f),
+                                        fontSize = config.fontSizeSp.sp,
+                                        lineHeight = (config.fontSizeSp * config.lineHeightMultiplier).sp,
+                                        textAlign = if (config.alignCenter) TextAlign.Center else TextAlign.Start,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(160.dp))
                         } else {
                             Text(
                                 text = displayedText,
@@ -275,6 +347,23 @@ fun PrompterFullscreenDialog(
                         Icon(Icons.Filled.RestartAlt, contentDescription = null, tint = StudioInk, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Début", color = StudioInk)
+                    }
+                    if (config.sourceMode == PrompterSourceMode.NETWORK && queue.size > 1) {
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    onAdvanceQueue()
+                                    scrollState.scrollTo(0)
+                                }
+                            },
+                            border = BorderStroke(1.dp, BroadcastCyan.copy(alpha = 0.6f)),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("prompter_fs_next_button")
+                        ) {
+                            Icon(Icons.Filled.SkipNext, contentDescription = "Message suivant", tint = BroadcastCyan, modifier = Modifier.size(18.dp))
+                        }
                     }
                     Button(
                         onClick = { isScrolling = !isScrolling },
@@ -343,6 +432,9 @@ fun PrompterSettingsDialog(
     var showGuide by remember(config.showReadingGuide) { mutableStateOf(config.showReadingGuide) }
     var alignCenter by remember(config.alignCenter) { mutableStateOf(config.alignCenter) }
     var textTone by remember(config.textTone) { mutableStateOf(config.textTone) }
+    var requireAuth by remember(config.requireAuth) { mutableStateOf(config.requireAuth) }
+    var authToken by remember(config.authToken) { mutableStateOf(config.authToken) }
+    var showToken by remember { mutableStateOf(false) }
 
     val buildDraft = {
         PrompterConfig(
@@ -357,7 +449,9 @@ fun PrompterSettingsDialog(
             mirrorHorizontal = mirror,
             showReadingGuide = showGuide,
             alignCenter = alignCenter,
-            textTone = textTone
+            textTone = textTone,
+            requireAuth = requireAuth,
+            authToken = authToken.trim()
         )
     }
 
@@ -684,6 +778,124 @@ fun PrompterSettingsDialog(
                             colors = SwitchDefaults.colors(checkedThumbColor = StudioObsidian, checkedTrackColor = BroadcastCyan, uncheckedTrackColor = StudioRackElevated)
                         )
                     }
+
+                    HorizontalDivider(color = StudioHairlineSoft)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Lock,
+                            contentDescription = null,
+                            tint = if (requireAuth) SignalEmerald else StudioInkMuted,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text("Sécurité du prompteur", style = MaterialTheme.typography.labelMedium, color = StudioInkMuted)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Sécuriser le prompteur (code / jeton)",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = StudioInk,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Switch(
+                            checked = requireAuth,
+                            onCheckedChange = { enabledAuth ->
+                                requireAuth = enabledAuth
+                                if (enabledAuth && authToken.isBlank()) {
+                                    authToken = generatePrompterToken()
+                                }
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = StudioObsidian,
+                                checkedTrackColor = SignalEmerald,
+                                uncheckedTrackColor = StudioRackElevated
+                            ),
+                            modifier = Modifier.testTag("prompter_auth_switch")
+                        )
+                    }
+                    if (requireAuth) {
+                        OutlinedTextField(
+                            value = authToken,
+                            onValueChange = { authToken = it },
+                            label = { Text("Code / jeton d'accès") },
+                            placeholder = { Text("Ex. k9P2mX7qL4nR") },
+                            singleLine = true,
+                            visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
+                            trailingIcon = {
+                                IconButton(
+                                    onClick = { showToken = !showToken },
+                                    modifier = Modifier.testTag("prompter_token_visibility_button")
+                                ) {
+                                    Icon(
+                                        imageVector = if (showToken) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                        contentDescription = if (showToken) "Masquer le jeton" else "Afficher le jeton",
+                                        tint = StudioInkMuted
+                                    )
+                                }
+                            },
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = SignalEmerald,
+                                unfocusedBorderColor = StudioHairline,
+                                focusedLabelColor = SignalEmerald,
+                                unfocusedLabelColor = StudioInkMuted,
+                                focusedTextColor = StudioInk,
+                                unfocusedTextColor = StudioInk,
+                                cursorColor = SignalEmerald
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("prompter_auth_token_input")
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    authToken = generatePrompterToken()
+                                    showToken = true
+                                    onNotify("Nouveau jeton généré")
+                                },
+                                border = BorderStroke(1.dp, SignalEmerald.copy(alpha = 0.6f)),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("prompter_generate_token_button")
+                            ) {
+                                Text("Générer", color = SignalEmerald)
+                            }
+                            if (authToken.isNotBlank()) {
+                                OutlinedButton(
+                                    onClick = {
+                                        clipboard.setText(AnnotatedString(authToken.trim()))
+                                        onNotify("Jeton prompteur copié")
+                                    },
+                                    border = BorderStroke(1.dp, StudioHairline),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("prompter_copy_token_button")
+                                ) {
+                                    Icon(Icons.Filled.ContentCopy, contentDescription = null, tint = StudioInk, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Copier", color = StudioInk)
+                                }
+                            }
+                        }
+                        Text(
+                            text = "Protège /prompter et /promter indépendamment du flux audio /stream. Le jeton est chiffré via Android Keystore.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = StudioInkSubtle
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(14.dp))
@@ -721,6 +933,16 @@ fun PrompterSettingsDialog(
                     }
                 }
             }
+        }
+    }
+}
+
+private fun generatePrompterToken(length: Int = 12): String {
+    val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+    val rng = SecureRandom()
+    return buildString(length) {
+        repeat(length) {
+            append(alphabet[rng.nextInt(alphabet.length)])
         }
     }
 }

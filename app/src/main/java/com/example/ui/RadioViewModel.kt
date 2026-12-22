@@ -23,6 +23,7 @@ import com.example.model.LocalServerConfig
 import com.example.model.MixerState
 import com.example.model.MusicFolderItem
 import com.example.model.PrompterConfig
+import com.example.model.PrompterQueueItem
 import com.example.model.PrompterSourceMode
 import com.example.model.RadioSettings
 import com.example.model.RadioUiState
@@ -46,6 +47,7 @@ import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 class RadioViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -72,6 +74,8 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     private var prompterPollJob: Job? = null
     private var focusRequest: AudioFocusRequest? = null
     private var lastMetadataSent: String = ""
+    private val prompterMsgId = AtomicLong(1L)
+    private var lastPolledRawPrompterText: String? = null
 
     init {
         engines.onExternalRelayMetadata = { title, artist ->
@@ -100,19 +104,10 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         }
         engines.onPrompterTextReceived = { text ->
             viewModelScope.launch {
-                val time = formatNowTime()
-                _uiState.update { cur ->
-                    cur.copy(
-                        prompterNetwork = cur.prompterNetwork.copy(
-                            receivedText = text,
-                            isFetching = false,
-                            lastSyncedAt = time,
-                            lastSourceLabel = "Wi-Fi local (/prompter)",
-                            errorMessage = null
-                        )
-                    )
+                val time = enqueuePrompterMessage(text, "Wi-Fi local (/prompter)")
+                if (time != null) {
+                    showBanner("Message ajouté au prompteur ($time)")
                 }
-                showBanner("Texte reçu sur le prompteur ($time)")
             }
         }
 
@@ -161,6 +156,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                     prompter = saved.prompter
                 )
             }
+            streamEngine.setPrompterSecurity(saved.prompter.requireAuth, saved.prompter.authToken)
             streamEngine.updatePrompterText(
                 if (saved.prompter.sourceMode == PrompterSourceMode.LOCAL) saved.prompter.localText else ""
             )
@@ -1448,15 +1444,24 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     fun updatePrompterConfig(config: PrompterConfig) {
         val prev = _uiState.value.prompter
         _uiState.update { it.copy(prompter = config) }
+        streamEngine.setPrompterSecurity(config.requireAuth, config.authToken)
         if (config.sourceMode == PrompterSourceMode.LOCAL) {
             streamEngine.updatePrompterText(config.localText)
+        } else {
+            val combined = _uiState.value.prompterNetwork.messages.joinToString("\n\n") { it.text }
+            streamEngine.updatePrompterText(combined)
         }
         viewModelScope.launch { repository.savePrompter(config) }
         if (prev.enabled != config.enabled ||
             prev.sourceMode != config.sourceMode ||
             prev.networkUrl != config.networkUrl ||
-            prev.networkPollSeconds != config.networkPollSeconds
+            prev.networkPollSeconds != config.networkPollSeconds ||
+            prev.requireAuth != config.requireAuth ||
+            prev.authToken != config.authToken
         ) {
+            if (prev.networkUrl != config.networkUrl) {
+                lastPolledRawPrompterText = null
+            }
             restartPrompterPolling()
         }
     }
@@ -1466,31 +1471,38 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshPrompterFromNetwork(manual: Boolean = false) {
-        val url = _uiState.value.prompter.networkUrl.trim()
+        val cfg = _uiState.value.prompter
+        val url = cfg.networkUrl.trim()
         if (url.isBlank()) {
             if (manual) showBanner("Saisissez une URL réseau pour le prompteur")
             return
         }
+        val bearerToken = cfg.authToken.takeIf { cfg.requireAuth && it.isNotBlank() }
         viewModelScope.launch {
             _uiState.update {
                 it.copy(prompterNetwork = it.prompterNetwork.copy(isFetching = true, errorMessage = null))
             }
-            val result = PrompterNetworkClient.fetch(url)
+            val result = PrompterNetworkClient.fetch(url, authToken = bearerToken)
             result.onSuccess { text ->
-                val time = formatNowTime()
-                streamEngine.updatePrompterText(text)
-                _uiState.update { cur ->
-                    cur.copy(
-                        prompterNetwork = cur.prompterNetwork.copy(
-                            receivedText = text,
-                            isFetching = false,
-                            lastSyncedAt = time,
-                            lastSourceLabel = "URL distante",
-                            errorMessage = null
+                val cleaned = text.trim()
+                val shouldEnqueue = cleaned.isNotBlank() && (manual || cleaned != lastPolledRawPrompterText)
+                if (shouldEnqueue) {
+                    val time = enqueuePrompterMessage(cleaned, "URL distante")
+                    lastPolledRawPrompterText = cleaned
+                    if (manual && time != null) showBanner("Message ajouté au prompteur ($time)")
+                } else {
+                    val time = formatNowTime()
+                    _uiState.update { cur ->
+                        cur.copy(
+                            prompterNetwork = cur.prompterNetwork.copy(
+                                isFetching = false,
+                                lastSyncedAt = time,
+                                errorMessage = null
+                            )
                         )
-                    )
+                    }
+                    if (manual) showBanner("Aucun nouveau texte à ajouter")
                 }
-                if (manual) showBanner("Prompteur mis à jour ($time)")
             }.onFailure { err ->
                 val msg = err.localizedMessage ?: "Échec de récupération du prompteur"
                 _uiState.update { cur ->
@@ -1504,6 +1516,77 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                 if (manual) showBanner(msg)
             }
         }
+    }
+
+    private fun enqueuePrompterMessage(rawText: String, sourceLabel: String): String? {
+        val cleaned = rawText.trim()
+        if (cleaned.isEmpty()) return null
+        val time = formatNowTime()
+        val item = PrompterQueueItem(
+            id = prompterMsgId.getAndIncrement(),
+            text = cleaned,
+            receivedAt = time,
+            sourceLabel = sourceLabel
+        )
+        var combinedForServer = ""
+        _uiState.update { cur ->
+            val nextMessages = (cur.prompterNetwork.messages + item).takeLast(50)
+            val combined = nextMessages.joinToString("\n\n") { it.text }
+            combinedForServer = combined
+            cur.copy(
+                prompterNetwork = cur.prompterNetwork.copy(
+                    receivedText = combined,
+                    messages = nextMessages,
+                    isFetching = false,
+                    lastSyncedAt = time,
+                    lastSourceLabel = sourceLabel,
+                    errorMessage = null
+                )
+            )
+        }
+        if (_uiState.value.prompter.sourceMode == PrompterSourceMode.NETWORK) {
+            streamEngine.updatePrompterText(combinedForServer)
+        }
+        return time
+    }
+
+    fun advancePrompterQueue() {
+        var combinedForServer = ""
+        var changed = false
+        _uiState.update { cur ->
+            val current = cur.prompterNetwork.messages
+            if (current.isEmpty()) return@update cur
+            val next = current.drop(1)
+            val combined = next.joinToString("\n\n") { it.text }
+            combinedForServer = combined
+            changed = true
+            cur.copy(
+                prompterNetwork = cur.prompterNetwork.copy(
+                    receivedText = combined,
+                    messages = next
+                )
+            )
+        }
+        if (changed && _uiState.value.prompter.sourceMode == PrompterSourceMode.NETWORK) {
+            streamEngine.updatePrompterText(combinedForServer)
+        }
+    }
+
+    fun clearPrompterQueue() {
+        lastPolledRawPrompterText = null
+        _uiState.update { cur ->
+            cur.copy(
+                prompterNetwork = cur.prompterNetwork.copy(
+                    receivedText = "",
+                    messages = emptyList(),
+                    errorMessage = null
+                )
+            )
+        }
+        if (_uiState.value.prompter.sourceMode == PrompterSourceMode.NETWORK) {
+            streamEngine.updatePrompterText("")
+        }
+        showBanner("File du prompteur vidée")
     }
 
     private fun restartPrompterPolling() {

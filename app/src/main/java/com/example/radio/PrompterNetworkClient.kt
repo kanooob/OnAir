@@ -55,7 +55,7 @@ object PrompterNetworkClient {
     private const val READ_TIMEOUT_MS = 6000
     private const val MAX_REDIRECTS = 3
 
-    suspend fun fetch(rawUrl: String): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun fetch(rawUrl: String, authToken: String? = null): Result<String> = withContext(Dispatchers.IO) {
         val trimmed = rawUrl.trim()
         if (!PrompterTextParser.isAllowedUrl(trimmed)) {
             return@withContext Result.failure(
@@ -73,9 +73,15 @@ object PrompterNetworkClient {
                     readTimeout = READ_TIMEOUT_MS
                     requestMethod = "GET"
                     instanceFollowRedirects = false
-                    setRequestProperty("User-Agent", "OnAir-Radio-Prompter/1.5")
+                    setRequestProperty("User-Agent", "OnAir-Radio-Prompter/1.6")
                     setRequestProperty("Accept", "text/plain, application/json;q=0.9, */*;q=0.5")
                     setRequestProperty("Cache-Control", "no-cache")
+                    val host = url.host.orEmpty().lowercase()
+                    val isSecureOrLoopback = url.protocol.equals("https", true) ||
+                        host == "localhost" || host == "127.0.0.1"
+                    if (!authToken.isNullOrBlank() && isSecureOrLoopback) {
+                        setRequestProperty("Authorization", "Bearer ${authToken.trim()}")
+                    }
                 }
 
                 try {

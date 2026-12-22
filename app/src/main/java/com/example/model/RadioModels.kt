@@ -285,7 +285,17 @@ data class PrompterConfig(
     val mirrorHorizontal: Boolean = false,
     val showReadingGuide: Boolean = true,
     val alignCenter: Boolean = false,
-    val textTone: PrompterTextTone = PrompterTextTone.IVORY
+    val textTone: PrompterTextTone = PrompterTextTone.IVORY,
+    val requireAuth: Boolean = false,
+    val authToken: String = ""
+)
+
+@Immutable
+data class PrompterQueueItem(
+    val id: Long,
+    val text: String,
+    val receivedAt: String,
+    val sourceLabel: String
 )
 
 @Immutable
@@ -309,6 +319,7 @@ data class TranscriptionUiState(
 @Immutable
 data class PrompterNetworkState(
     val receivedText: String = "",
+    val messages: List<PrompterQueueItem> = emptyList(),
     val isFetching: Boolean = false,
     val lastSyncedAt: String = "",
     val lastSourceLabel: String = "",
@@ -395,13 +406,38 @@ data class RadioUiState(
 )
 
 fun defaultSemVerInfo(): SemVerEvaluation = SemVerEvaluation(
-    versionName = "1.5.0",
-    versionCode = 6,
+    versionName = "1.6.0",
+    versionCode = 8,
     appId = "fr.galaxie.radio",
-    majorJustification = "1 — Données, playlists, réglages Icecast/Wi-Fi et préférences audio restent entièrement rétrocompatibles (nouvelles clés DataStore avec valeurs par défaut).",
-    minorJustification = "5 — Ajout de la transcription en direct via le moteur natif Android (désactivable, dernière phrase en haut) sous le micro en direct, et ajout d'un prompteur facultatif et paramétrable (texte local préparé ou reçu depuis le réseau).",
-    patchJustification = "0 — Première version de la branche mineure 1.5 intégrant aussi le retrait des images IA du Studio pour un rendu plus sobre.",
+    majorJustification = "1 — Données, playlists, réglages Icecast/Wi-Fi et endpoints /stream & /status entièrement rétrocompatibles.",
+    minorJustification = "6 — Ajout de l'envoi par Entrée (Maj+Entrée = saut de ligne) sur le prompteur web, d'une file d'attente FIFO dans l'app (l'ancien texte reste affiché jusqu'à ce qu'il soit entièrement passé) et de la sécurisation indépendante du prompteur (jeton chiffré via Android Keystore).",
+    patchJustification = "0 — Nouvelle version mineure regroupant ces évolutions du prompteur.",
     changelog = listOf(
+        SemVerChange(
+            version = "1.6.0",
+            date = "Déc. 2026",
+            typeLabel = "FILE D'ATTENTE & SÉCURITÉ PROMPTEUR",
+            summary = "Entrée pour envoyer (Maj+Entrée = nouvelle ligne), texte conservé jusqu'à lecture complète et accès prompteur sécurisé",
+            details = listOf(
+                "Page web /prompter & /promter : appuyer sur Entrée envoie immédiatement le texte, Maj+Entrée insère un saut de ligne",
+                "File d'attente FIFO côté app : un nouveau texte reçu ne supprime jamais l'ancien tant qu'il n'est pas entièrement passé (défilement fluide, bouton Lu/Suivant et badge du nombre de messages en attente)",
+                "Sécurité dédiée au prompteur : option de verrouillage par mot de passe / jeton chiffré dans Android Keystore (indépendant de l'audio /stream), page de déverrouillage sombre dans le navigateur et en-tête Authorization/X-Prompter-Key",
+                "L'URL réseau distante reçoit aussi le jeton uniquement en HTTPS ou sur localhost"
+            )
+        ),
+        SemVerChange(
+            version = "1.5.1",
+            date = "Déc. 2026",
+            typeLabel = "CORRECTIF SERVEUR HTTP & PROMPTEUR",
+            summary = "Endpoint /promter réparé, page web prompteur sombre et réponses 404/405 propres",
+            details = listOf(
+                "Alias /promter ajouté en plus de /prompter (normalisation des slashs finaux)",
+                "GET /prompter et /promter : page web sombre (#0E100C / #8C935D) avec polling 1,5 s et envoi en direct pour navigateur, ou JSON pour les clients API (?format=json ou Accept: application/json)",
+                "POST / PUT /prompter et /promter : prise en charge JSON {\"text\":...} ou text/plain, Transfer-Encoding: chunked, Expect: 100-continue, limite 64 Ko et réponse 200 OK JSON",
+                "Routes inconnues → 404 Not Found et méthodes non supportées → 405 Method Not Allowed (avec Allow et Content-Length), vidange du corps et shutdownOutput() avant close() pour éviter tout TCP RST",
+                "/stream et /status conservés intacts"
+            )
+        ),
         SemVerChange(
             version = "1.5.0",
             date = "Déc. 2026",

@@ -266,6 +266,8 @@ fun GalaxieRadioApp(
                                 onTogglePrompterEnabled = viewModel::togglePrompterEnabled,
                                 onUpdatePrompterConfig = viewModel::updatePrompterConfig,
                                 onRefreshPrompterNetwork = { viewModel.refreshPrompterFromNetwork(manual = true) },
+                                onAdvancePrompterQueue = viewModel::advancePrompterQueue,
+                                onClearPrompterQueue = viewModel::clearPrompterQueue,
                                 onNotify = viewModel::notify,
                                 onNavigateToTab = viewModel::selectTab,
                                 modifier = contentModifier

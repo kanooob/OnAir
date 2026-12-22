@@ -189,7 +189,7 @@ private fun SettingsHomeMenu(
     val semVer = state.semVerInfo
     val parts = semVer.versionName.split(".")
     val major = parts.getOrNull(0) ?: "1"
-    val minor = parts.getOrNull(1) ?: "5"
+    val minor = parts.getOrNull(1) ?: "6"
     val patch = parts.getOrNull(2) ?: "0"
 
     val localLive = state.localServerConnection is ConnectionState.Live

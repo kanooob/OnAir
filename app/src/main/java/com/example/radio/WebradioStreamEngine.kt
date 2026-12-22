@@ -147,9 +147,20 @@ class WebradioStreamEngine(private val context: Context) {
     @Volatile
     private var currentPrompterUpdatedAtMs: Long = 0L
 
+    @Volatile
+    private var prompterRequireAuth: Boolean = false
+
+    @Volatile
+    private var prompterAuthToken: String = ""
+
     fun updatePrompterText(text: String) {
         currentPrompterText = text
         currentPrompterUpdatedAtMs = System.currentTimeMillis()
+    }
+
+    fun setPrompterSecurity(requireAuth: Boolean, token: String) {
+        prompterRequireAuth = requireAuth
+        prompterAuthToken = token.trim()
     }
 
     // Shared real-time AAC-LC ADTS encoder (fallback to WAV PCM only if MediaCodec fails)
@@ -886,73 +897,447 @@ class WebradioStreamEngine(private val context: Context) {
         return null
     }
 
-    private fun sendSimpleHttpError(out: OutputStream, status: String, message: String) {
-        val body = message.toByteArray(Charsets.UTF_8)
+    private fun sendHttpResponse(
+        out: OutputStream,
+        status: String,
+        contentType: String,
+        body: ByteArray,
+        includeBody: Boolean = true,
+        extraHeaders: List<Pair<String, String>> = emptyList()
+    ) {
         val resp = buildString {
             append("HTTP/1.1 $status\r\n")
-            append("Content-Type: text/plain; charset=utf-8\r\n")
+            append("Content-Type: $contentType\r\n")
             append("Content-Length: ${body.size}\r\n")
             append("Cache-Control: no-store\r\n")
+            extraHeaders.forEach { (k, v) ->
+                append("$k: $v\r\n")
+            }
             append("Connection: close\r\n")
             append("\r\n")
         }
         runCatching {
             out.write(resp.toByteArray(Charsets.UTF_8))
-            out.write(body)
+            if (includeBody && body.isNotEmpty()) {
+                out.write(body)
+            }
             out.flush()
         }
     }
 
-    private fun handleLocalClient(socket: Socket) {
+    private fun sendSimpleHttpError(
+        out: OutputStream,
+        status: String,
+        message: String,
+        extraHeaders: List<Pair<String, String>> = emptyList()
+    ) {
+        sendHttpResponse(
+            out = out,
+            status = status,
+            contentType = "text/plain; charset=utf-8",
+            body = message.toByteArray(Charsets.UTF_8),
+            includeBody = true,
+            extraHeaders = extraHeaders
+        )
+    }
+
+    private fun closeGracefully(socket: Socket, out: OutputStream?) {
+        runCatching { out?.flush() }
+        runCatching { socket.shutdownOutput() }
+        runCatching { socket.close() }
+    }
+
+    private fun drainUnreadBodyQuietly(
+        input: InputStream,
+        contentLength: Long,
+        isChunked: Boolean
+    ) {
+        if (isChunked) {
+            runCatching { readBoundedChunkedBody(input, PrompterTextParser.MAX_TEXT_BYTES) }
+            return
+        }
+        if (contentLength <= 0L) return
+        val toSkip = minOf(contentLength, PrompterTextParser.MAX_TEXT_BYTES.toLong())
+        val buf = ByteArray(1024)
+        var remaining = toSkip
         runCatching {
+            while (remaining > 0L) {
+                val read = input.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
+                if (read <= 0) break
+                remaining -= read
+            }
+        }
+    }
+
+    private fun readBoundedFixedBody(input: InputStream, length: Int): ByteArray {
+        val rawBody = ByteArray(length)
+        var offset = 0
+        while (offset < length) {
+            val read = input.read(rawBody, offset, length - offset)
+            if (read <= 0) break
+            offset += read
+        }
+        return if (offset == rawBody.size) rawBody else rawBody.copyOf(offset)
+    }
+
+    /**
+     * Reads a Transfer-Encoding: chunked request body up to [maxBytes].
+     * Returns null if malformed or exceeding [maxBytes].
+     */
+    private fun readBoundedChunkedBody(input: InputStream, maxBytes: Int): ByteArray? {
+        val result = java.io.ByteArrayOutputStream()
+        val lineBuf = StringBuilder()
+        var total = 0
+        while (true) {
+            lineBuf.setLength(0)
+            while (true) {
+                val b = input.read()
+                if (b < 0) return null
+                if (b == '\n'.code) break
+                if (b != '\r'.code) {
+                    if (lineBuf.length > 64) return null
+                    lineBuf.append(b.toChar())
+                }
+            }
+            val sizeToken = lineBuf.toString().substringBefore(';').trim()
+            val chunkSize = sizeToken.toIntOrNull(16) ?: return null
+            if (chunkSize < 0) return null
+            if (chunkSize == 0) {
+                // Consume trailing headers until blank line
+                while (true) {
+                    lineBuf.setLength(0)
+                    while (true) {
+                        val b = input.read()
+                        if (b < 0) break
+                        if (b == '\n'.code) break
+                        if (b != '\r'.code && lineBuf.length < 512) lineBuf.append(b.toChar())
+                    }
+                    if (lineBuf.isEmpty()) break
+                }
+                return result.toByteArray()
+            }
+            if (total + chunkSize > maxBytes) return null
+            val chunk = readBoundedFixedBody(input, chunkSize)
+            if (chunk.size != chunkSize) return null
+            result.write(chunk)
+            total += chunkSize
+            // Consume CRLF after chunk data
+            val cr = input.read()
+            if (cr == '\r'.code) {
+                input.read() // LF
+            } else if (cr != '\n'.code && cr < 0) {
+                return null
+            }
+        }
+    }
+
+    private fun buildPrompterHtml(path: String, isSecured: Boolean, prefilledKey: String = ""): ByteArray {
+        val safeStation = HttpSecurityUtils.escapeHtml(currentStationName)
+        val safeText = HttpSecurityUtils.escapeHtml(currentPrompterText)
+        val safePath = HttpSecurityUtils.escapeHtml(path)
+        val safePrefilledKey = HttpSecurityUtils.escapeHtml(prefilledKey)
+        val lockButtonHtml = if (isSecured) {
+            """<button type="button" class="lock-btn" id="lockBtn" title="Verrouiller">Verrouiller</button>"""
+        } else ""
+        return """
+            <!DOCTYPE html>
+            <html lang="fr">
+            <head>
+              <meta charset="utf-8" />
+              <meta name="viewport" content="width=device-width, initial-scale=1" />
+              <title>$safeStation — Prompteur</title>
+              <style>
+                :root { color-scheme: dark; }
+                body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#0E100C; color:#F3F4EE; min-height:100vh; display:flex; flex-direction:column; }
+                header { background:#141711; border-bottom:1px solid #33392D; padding:12px 16px; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+                .brand { display:flex; align-items:center; gap:10px; }
+                .badge { background:#282C1B; color:#8C935D; border:1px solid rgba(140,147,93,0.45); padding:4px 10px; border-radius:99px; font-size:11px; font-weight:700; letter-spacing:0.6px; }
+                .right { display:flex; align-items:center; gap:10px; }
+                .meta { color:#A7AD9C; font-size:12px; }
+                .lock-btn { background:transparent; color:#A7AD9C; border:1px solid #33392D; border-radius:8px; padding:6px 10px; font-size:12px; cursor:pointer; }
+                .lock-btn:hover { border-color:#8C935D; color:#F3F4EE; }
+                main { flex:1; max-width:920px; width:100%; margin:0 auto; padding:24px 18px 156px; box-sizing:border-box; }
+                .screen { background:#1B1F17; border:1px solid #33392D; border-radius:20px; padding:28px 24px; min-height:220px; font-size:clamp(22px, 4vw, 38px); line-height:1.48; white-space:pre-wrap; word-wrap:break-word; }
+                .empty { color:#767D6A; font-style:italic; font-size:18px; }
+                .composer-wrap { position:fixed; bottom:0; left:0; right:0; background:#141711; border-top:1px solid #33392D; padding:10px 16px 12px; }
+                .composer { display:flex; gap:10px; align-items:flex-end; max-width:920px; margin:0 auto; }
+                .hint { max-width:920px; margin:6px auto 0; color:#767D6A; font-size:11px; }
+                textarea { flex:1; min-height:44px; max-height:120px; resize:vertical; background:#0E100C; color:#F3F4EE; border:1px solid #33392D; border-radius:12px; padding:10px 12px; font-family:inherit; font-size:14px; }
+                textarea:focus { outline:none; border-color:#8C935D; }
+                button.send { background:#8C935D; color:#0E100C; border:none; border-radius:12px; padding:12px 18px; font-weight:700; font-size:14px; cursor:pointer; min-height:44px; }
+                button.send:hover { background:#B5BC85; }
+              </style>
+            </head>
+            <body>
+              <header>
+                <div class="brand">
+                  <span class="badge">${if (isSecured) "PROMPTEUR SÉCURISÉ" else "PROMPTEUR"}</span>
+                  <strong>$safeStation</strong>
+                </div>
+                <div class="right">
+                  <div class="meta" id="status">Synchro en cours…</div>
+                  $lockButtonHtml
+                </div>
+              </header>
+              <main>
+                <div class="screen" id="text">$safeText</div>
+              </main>
+              <div class="composer-wrap">
+                <form class="composer" id="form">
+                  <textarea id="input" placeholder="Écrivez un message pour le prompteur…"></textarea>
+                  <button class="send" type="submit">Envoyer</button>
+                </form>
+                <div class="hint">Entrée : envoyer · Maj+Entrée : saut de ligne</div>
+              </div>
+              <script>
+                const qs = window.location.search || '';
+                const apiPath = '$safePath';
+                const params = new URLSearchParams(qs);
+                const keyStorage = 'onair_prompter_key';
+                let authKey = '$safePrefilledKey' || params.get('key') || params.get('token') || sessionStorage.getItem(keyStorage) || '';
+                if (authKey) sessionStorage.setItem(keyStorage, authKey);
+
+                const apiUrl = apiPath + (qs ? qs + '&format=json' : '?format=json');
+                const postUrl = apiPath + qs;
+                const textEl = document.getElementById('text');
+                const statusEl = document.getElementById('status');
+                const formEl = document.getElementById('form');
+                const inputEl = document.getElementById('input');
+                const lockBtn = document.getElementById('lockBtn');
+                let lastUpdated = -1;
+
+                function authHeaders(extra) {
+                  const h = Object.assign({}, extra || {});
+                  if (authKey) h['X-Prompter-Key'] = authKey;
+                  return h;
+                }
+
+                if (lockBtn) {
+                  lockBtn.addEventListener('click', () => {
+                    sessionStorage.removeItem(keyStorage);
+                    window.location.href = apiPath;
+                  });
+                }
+
+                function renderText(t) {
+                  if (!t || !t.trim()) {
+                    textEl.classList.add('empty');
+                    textEl.textContent = 'En attente de texte…';
+                  } else {
+                    textEl.classList.remove('empty');
+                    textEl.textContent = t;
+                  }
+                }
+                renderText(textEl.textContent);
+
+                async function poll() {
+                  try {
+                    const r = await fetch(apiUrl, { cache: 'no-store', headers: authHeaders() });
+                    if (r.status === 401) {
+                      sessionStorage.removeItem(keyStorage);
+                      window.location.reload();
+                      return;
+                    }
+                    if (!r.ok) { statusEl.textContent = 'Erreur HTTP ' + r.status; return; }
+                    const j = await r.json();
+                    if (j.updatedAt !== lastUpdated) {
+                      lastUpdated = j.updatedAt;
+                      renderText(j.text || '');
+                    }
+                    const d = new Date();
+                    statusEl.textContent = 'En ligne · ' + d.toLocaleTimeString();
+                  } catch (e) {
+                    statusEl.textContent = 'Hors ligne…';
+                  }
+                }
+                poll();
+                setInterval(poll, 1500);
+
+                async function sendCurrentText() {
+                  const val = inputEl.value;
+                  if (!val || !val.trim()) return;
+                  try {
+                    const r = await fetch(postUrl, {
+                      method: 'POST',
+                      headers: authHeaders({ 'Content-Type': 'application/json' }),
+                      body: JSON.stringify({ text: val })
+                    });
+                    if (r.status === 401) {
+                      sessionStorage.removeItem(keyStorage);
+                      window.location.reload();
+                      return;
+                    }
+                    if (r.ok) {
+                      inputEl.value = '';
+                      lastUpdated = -1;
+                      poll();
+                    } else {
+                      statusEl.textContent = 'Envoi refusé (' + r.status + ')';
+                    }
+                  } catch (err) {
+                    statusEl.textContent = 'Erreur d\'envoi';
+                  }
+                }
+
+                inputEl.addEventListener('keydown', (e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    sendCurrentText();
+                  }
+                });
+
+                formEl.addEventListener('submit', (e) => {
+                  e.preventDefault();
+                  sendCurrentText();
+                });
+              </script>
+            </body>
+            </html>
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+    }
+
+    private fun buildPrompterAuthHtml(path: String): ByteArray {
+        val safeStation = HttpSecurityUtils.escapeHtml(currentStationName)
+        val safePath = HttpSecurityUtils.escapeHtml(path)
+        return """
+            <!DOCTYPE html>
+            <html lang="fr">
+            <head>
+              <meta charset="utf-8" />
+              <meta name="viewport" content="width=device-width, initial-scale=1" />
+              <title>$safeStation — Accès prompteur</title>
+              <style>
+                :root { color-scheme: dark; }
+                body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#0E100C; color:#F3F4EE; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:16px; box-sizing:border-box; }
+                .card { background:#1B1F17; border:1px solid #33392D; border-radius:22px; padding:28px 24px; width:100%; max-width:380px; }
+                .badge { display:inline-block; background:#282C1B; color:#8C935D; border:1px solid rgba(140,147,93,0.45); padding:4px 10px; border-radius:99px; font-size:11px; font-weight:700; letter-spacing:0.6px; }
+                h1 { font-size:20px; margin:14px 0 6px; }
+                p { color:#A7AD9C; font-size:13px; margin:0 0 18px; line-height:1.45; }
+                input { width:100%; box-sizing:border-box; background:#0E100C; color:#F3F4EE; border:1px solid #33392D; border-radius:12px; padding:12px 14px; font-size:15px; margin-bottom:12px; }
+                input:focus { outline:none; border-color:#8C935D; }
+                button { width:100%; background:#8C935D; color:#0E100C; border:none; border-radius:12px; padding:12px; font-weight:700; font-size:14px; cursor:pointer; min-height:46px; }
+                .err { color:#EF7A76; font-size:12px; margin-top:10px; min-height:16px; }
+              </style>
+            </head>
+            <body>
+              <div class="card">
+                <span class="badge">PROMPTEUR SÉCURISÉ</span>
+                <h1>$safeStation</h1>
+                <p>Entrez le code ou jeton d'accès pour lire et envoyer des messages sur le prompteur.</p>
+                <form id="authForm">
+                  <input type="password" id="code" placeholder="Code / jeton d'accès" autocomplete="current-password" required />
+                  <button type="submit">Déverrouiller</button>
+                  <div class="err" id="err"></div>
+                </form>
+              </div>
+              <script>
+                const path = '$safePath';
+                const errEl = document.getElementById('err');
+                const codeEl = document.getElementById('code');
+                const saved = sessionStorage.getItem('onair_prompter_key');
+                if (saved) {
+                  fetch(path + '?format=json', { headers: { 'X-Prompter-Key': saved } })
+                    .then(r => { if (r.ok) window.location.replace(path + '?key=' + encodeURIComponent(saved)); else sessionStorage.removeItem('onair_prompter_key'); })
+                    .catch(() => {});
+                }
+                document.getElementById('authForm').addEventListener('submit', async (e) => {
+                  e.preventDefault();
+                  errEl.textContent = '';
+                  const key = codeEl.value.trim();
+                  if (!key) return;
+                  try {
+                    const r = await fetch(path + '?format=json', {
+                      headers: { 'X-Prompter-Key': key },
+                      cache: 'no-store'
+                    });
+                    if (r.ok) {
+                      sessionStorage.setItem('onair_prompter_key', key);
+                      window.location.replace(path + '?key=' + encodeURIComponent(key));
+                    } else {
+                      errEl.textContent = 'Code d\'accès incorrect.';
+                    }
+                  } catch (ex) {
+                    errEl.textContent = 'Serveur injoignable.';
+                  }
+                });
+              </script>
+            </body>
+            </html>
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+    }
+
+    private fun handleLocalClient(socket: Socket) {
+        var out: OutputStream? = null
+        var streamingHandoff = false
+        try {
             socket.tcpNoDelay = true
             socket.soTimeout = HEADER_READ_TIMEOUT_MS
             val cfg = localServerConfig
-            val out = socket.getOutputStream()
+            val input = socket.getInputStream()
+            out = socket.getOutputStream()
 
             if (cfg.localNetworkOnly && !isLocalNetworkAddress(socket.inetAddress)) {
                 sendSimpleHttpError(out, "403 Forbidden", "Accès réservé au réseau local.")
-                socket.close()
                 return
             }
 
-            val headerLines = readBoundedHttpHeaders(socket.getInputStream())
+            val headerLines = readBoundedHttpHeaders(input)
             if (headerLines == null) {
                 sendSimpleHttpError(out, "400 Bad Request", "Requête invalide ou en-têtes trop volumineux.")
-                socket.close()
                 return
             }
 
             val requestLine = headerLines.first()
             var wantsIcyMetadata = false
             var bearerToken: String? = null
-            var contentLength = 0
+            var prompterKeyHeader: String? = null
+            var contentLength = -1L
             var contentTypeHeader: String? = null
+            var acceptHeader = ""
+            var isChunked = false
+            var expectContinue = false
+
             for (i in 1 until headerLines.size) {
                 val line = headerLines[i]
-                if (line.startsWith("Icy-MetaData:", ignoreCase = true) && line.contains("1")) {
-                    wantsIcyMetadata = true
-                } else if (line.startsWith("Authorization:", ignoreCase = true)) {
-                    val value = line.substringAfter(':', "").trim()
-                    if (value.startsWith("Bearer ", ignoreCase = true)) {
-                        bearerToken = value.substring(7).trim()
+                when {
+                    line.startsWith("Icy-MetaData:", ignoreCase = true) && line.contains("1") -> {
+                        wantsIcyMetadata = true
                     }
-                } else if (line.startsWith("Content-Length:", ignoreCase = true)) {
-                    contentLength = line.substringAfter(':', "").trim().toIntOrNull() ?: 0
-                } else if (line.startsWith("Content-Type:", ignoreCase = true)) {
-                    contentTypeHeader = line.substringAfter(':', "").trim()
+                    line.startsWith("Authorization:", ignoreCase = true) -> {
+                        val value = line.substringAfter(':', "").trim()
+                        if (value.startsWith("Bearer ", ignoreCase = true)) {
+                            bearerToken = value.substring(7).trim()
+                        }
+                    }
+                    line.startsWith("X-Prompter-Key:", ignoreCase = true) -> {
+                        prompterKeyHeader = line.substringAfter(':', "").trim()
+                    }
+                    line.startsWith("Content-Length:", ignoreCase = true) -> {
+                        contentLength = line.substringAfter(':', "").trim().toLongOrNull() ?: -1L
+                    }
+                    line.startsWith("Content-Type:", ignoreCase = true) -> {
+                        contentTypeHeader = line.substringAfter(':', "").trim()
+                    }
+                    line.startsWith("Accept:", ignoreCase = true) -> {
+                        acceptHeader = line.substringAfter(':', "").trim()
+                    }
+                    line.startsWith("Transfer-Encoding:", ignoreCase = true) -> {
+                        isChunked = line.substringAfter(':', "").contains("chunked", ignoreCase = true)
+                    }
+                    line.startsWith("Expect:", ignoreCase = true) -> {
+                        expectContinue = line.substringAfter(':', "").contains("100-continue", ignoreCase = true)
+                    }
                 }
             }
 
             val parts = requestLine.split(" ")
             val method = parts.getOrNull(0).orEmpty().uppercase()
             val rawTarget = parts.getOrNull(1).orEmpty()
-            val path = rawTarget.substringBefore('?')
+            val rawPath = rawTarget.substringBefore('?')
+            val path = if (rawPath.length > 1) rawPath.trimEnd('/') else rawPath.ifEmpty { "/" }
 
             if (path == "/favicon.ico") {
-                out.write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".toByteArray(Charsets.UTF_8))
-                out.flush()
-                socket.close()
+                sendHttpResponse(out, "204 No Content", "image/x-icon", ByteArray(0), includeBody = false)
                 return
             }
 
@@ -960,17 +1345,26 @@ class WebradioStreamEngine(private val context: Context) {
                 val queryToken = extractQueryParam(rawTarget, "token").orEmpty()
                 val provided = if (queryToken.isNotBlank()) queryToken else bearerToken.orEmpty()
                 if (!HttpSecurityUtils.constantTimeEquals(provided, cfg.authToken)) {
+                    drainUnreadBodyQuietly(input, contentLength, isChunked)
                     sendSimpleHttpError(out, "401 Unauthorized", "Jeton d'accès requis (?token=...).")
-                    socket.close()
                     return
                 }
             }
 
             when (path) {
                 "/stream" -> {
+                    if (method != "GET" && method != "HEAD") {
+                        drainUnreadBodyQuietly(input, contentLength, isChunked)
+                        sendSimpleHttpError(
+                            out,
+                            "405 Method Not Allowed",
+                            "Méthode non supportée. Utilisez GET ou HEAD.",
+                            extraHeaders = listOf("Allow" to "GET, HEAD")
+                        )
+                        return
+                    }
                     if (activeClients.size >= cfg.maxClients.coerceIn(1, 32)) {
                         sendSimpleHttpError(out, "503 Service Unavailable", "Limite maximale de clients atteinte.")
-                        socket.close()
                         return
                     }
                     val safeName = HttpSecurityUtils.sanitizeHttpHeaderValue(currentStationName, 128)
@@ -993,10 +1387,8 @@ class WebradioStreamEngine(private val context: Context) {
                     }
                     out.write(headers.toByteArray(Charsets.UTF_8))
                     out.flush()
-                    if (method == "HEAD") {
-                        socket.close()
-                        return
-                    }
+                    if (method == "HEAD") return
+
                     // Disable read timeout once streaming starts; write timeout/drops handled via bounded queue
                     socket.soTimeout = 0
                     val client = LocalStreamClient(
@@ -1011,11 +1403,23 @@ class WebradioStreamEngine(private val context: Context) {
                     }
                     activeClients.add(client)
                     _listenersCount.value = activeClients.size
+                    streamingHandoff = true
                     startClientWriter(client)
                     ensurePumpRunning()
                 }
+
                 "/status" -> {
-                    val json = JSONObject()
+                    if (method != "GET" && method != "HEAD") {
+                        drainUnreadBodyQuietly(input, contentLength, isChunked)
+                        sendSimpleHttpError(
+                            out,
+                            "405 Method Not Allowed",
+                            "Méthode non supportée. Utilisez GET ou HEAD.",
+                            extraHeaders = listOf("Allow" to "GET, HEAD")
+                        )
+                        return
+                    }
+                    val body = JSONObject()
                         .put("station", currentStationName)
                         .put("formatted", currentFormattedMetadata)
                         .put("title", currentTitle)
@@ -1025,95 +1429,159 @@ class WebradioStreamEngine(private val context: Context) {
                         .put("maxClients", cfg.maxClients)
                         .put("codec", _activeCodecLabel.value)
                         .put("metadataStatus", _metadataStatus.value.status)
-                        .put("version", "1.5.0")
+                        .put("version", "1.6.0")
                         .toString()
-                    val body = json.toByteArray(Charsets.UTF_8)
-                    val response = buildString {
-                        append("HTTP/1.1 200 OK\r\n")
-                        append("Content-Type: application/json; charset=utf-8\r\n")
-                        append("Content-Length: ${body.size}\r\n")
-                        append("Cache-Control: no-store\r\n")
-                        append("Connection: close\r\n")
-                        append("\r\n")
-                    }
-                    out.write(response.toByteArray(Charsets.UTF_8))
-                    out.write(body)
-                    out.flush()
-                    socket.close()
+                        .toByteArray(Charsets.UTF_8)
+                    sendHttpResponse(
+                        out = out,
+                        status = "200 OK",
+                        contentType = "application/json; charset=utf-8",
+                        body = body,
+                        includeBody = method == "GET"
+                    )
                 }
-                "/prompter" -> {
+
+                "/prompter", "/promter" -> {
+                    val formatParam = extractQueryParam(rawTarget, "format").orEmpty().lowercase()
+                    val wantsJson = formatParam == "json" ||
+                        acceptHeader.contains("application/json", ignoreCase = true) ||
+                        (acceptHeader.contains("text/plain", ignoreCase = true) && !acceptHeader.contains("text/html", ignoreCase = true))
+
+                    val isPrompterSecured = prompterRequireAuth && prompterAuthToken.isNotBlank()
+                    val providedPrompterKey = prompterKeyHeader
+                        ?.takeIf { it.isNotBlank() }
+                        ?: extractQueryParam(rawTarget, "key")?.takeIf { it.isNotBlank() }
+                        ?: extractQueryParam(rawTarget, "token")?.takeIf { it.isNotBlank() }
+                        ?: bearerToken.orEmpty()
+
+                    if (isPrompterSecured && !HttpSecurityUtils.constantTimeEquals(providedPrompterKey, prompterAuthToken)) {
+                        drainUnreadBodyQuietly(input, contentLength, isChunked)
+                        if ((method == "GET" || method == "HEAD") && !wantsJson) {
+                            sendHttpResponse(
+                                out = out,
+                                status = "200 OK",
+                                contentType = "text/html; charset=utf-8",
+                                body = buildPrompterAuthHtml(path),
+                                includeBody = method == "GET"
+                            )
+                        } else {
+                            sendSimpleHttpError(
+                                out = out,
+                                status = "401 Unauthorized",
+                                message = "Code d'accès prompteur requis (X-Prompter-Key, Bearer ou ?key=...).",
+                                extraHeaders = listOf("WWW-Authenticate" to "Bearer realm=\"OnAir Prompter\"")
+                            )
+                        }
+                        return
+                    }
+
                     when (method) {
                         "POST", "PUT" -> {
-                            if (contentLength <= 0 || contentLength > PrompterTextParser.MAX_TEXT_BYTES) {
-                                sendSimpleHttpError(
-                                    out,
-                                    if (contentLength > PrompterTextParser.MAX_TEXT_BYTES) "413 Payload Too Large" else "400 Bad Request",
-                                    "Taille du texte prompteur invalide (max 64 Ko)."
-                                )
-                                socket.close()
-                                return
+                            if (expectContinue) {
+                                runCatching {
+                                    out.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(Charsets.UTF_8))
+                                    out.flush()
+                                }
                             }
-                            val input = socket.getInputStream()
-                            val rawBody = ByteArray(contentLength)
-                            var offset = 0
-                            while (offset < contentLength) {
-                                val read = input.read(rawBody, offset, contentLength - offset)
-                                if (read <= 0) break
-                                offset += read
+
+                            val rawBody: ByteArray = when {
+                                isChunked -> {
+                                    readBoundedChunkedBody(input, PrompterTextParser.MAX_TEXT_BYTES) ?: run {
+                                        sendSimpleHttpError(out, "413 Payload Too Large", "Corps chunked invalide ou supérieur à 64 Ko.")
+                                        return
+                                    }
+                                }
+                                contentLength > PrompterTextParser.MAX_TEXT_BYTES -> {
+                                    sendSimpleHttpError(out, "413 Payload Too Large", "Taille du texte prompteur invalide (max 64 Ko).")
+                                    return
+                                }
+                                contentLength < 0L -> {
+                                    sendSimpleHttpError(out, "411 Length Required", "En-tête Content-Length requis (ou Transfer-Encoding: chunked).")
+                                    return
+                                }
+                                contentLength == 0L -> ByteArray(0)
+                                else -> readBoundedFixedBody(input, contentLength.toInt())
                             }
+
                             val extracted = PrompterTextParser.extractText(
-                                rawBody = String(rawBody, 0, offset, Charsets.UTF_8),
+                                rawBody = rawBody.toString(Charsets.UTF_8),
                                 contentType = contentTypeHeader
                             )
-                            currentPrompterText = extracted
                             currentPrompterUpdatedAtMs = System.currentTimeMillis()
-                            onPrompterTextReceived?.invoke(extracted)
+                            if (extracted.isNotBlank()) {
+                                currentPrompterText = if (currentPrompterText.isBlank()) extracted else "${currentPrompterText}\n\n${extracted}"
+                                onPrompterTextReceived?.invoke(extracted)
+                            }
 
                             val body = JSONObject()
                                 .put("ok", true)
+                                .put("text", currentPrompterText)
                                 .put("length", extracted.length)
                                 .put("updatedAt", currentPrompterUpdatedAtMs)
                                 .toString()
                                 .toByteArray(Charsets.UTF_8)
-                            val response = buildString {
-                                append("HTTP/1.1 200 OK\r\n")
-                                append("Content-Type: application/json; charset=utf-8\r\n")
-                                append("Content-Length: ${body.size}\r\n")
-                                append("Cache-Control: no-store\r\n")
-                                append("Connection: close\r\n")
-                                append("\r\n")
-                            }
-                            out.write(response.toByteArray(Charsets.UTF_8))
-                            out.write(body)
-                            out.flush()
-                            socket.close()
+                            sendHttpResponse(
+                                out = out,
+                                status = "200 OK",
+                                contentType = "application/json; charset=utf-8",
+                                body = body,
+                                includeBody = true
+                            )
                         }
+
                         "GET", "HEAD" -> {
-                            val body = JSONObject()
-                                .put("text", currentPrompterText)
-                                .put("updatedAt", currentPrompterUpdatedAtMs)
-                                .toString()
-                                .toByteArray(Charsets.UTF_8)
-                            val response = buildString {
-                                append("HTTP/1.1 200 OK\r\n")
-                                append("Content-Type: application/json; charset=utf-8\r\n")
-                                append("Content-Length: ${body.size}\r\n")
-                                append("Cache-Control: no-store\r\n")
-                                append("Connection: close\r\n")
-                                append("\r\n")
+                            if (wantsJson) {
+                                val body = JSONObject()
+                                    .put("text", currentPrompterText)
+                                    .put("updatedAt", currentPrompterUpdatedAtMs)
+                                    .toString()
+                                    .toByteArray(Charsets.UTF_8)
+                                sendHttpResponse(
+                                    out = out,
+                                    status = "200 OK",
+                                    contentType = "application/json; charset=utf-8",
+                                    body = body,
+                                    includeBody = method == "GET"
+                                )
+                            } else {
+                                val html = buildPrompterHtml(
+                                    path = path,
+                                    isSecured = isPrompterSecured,
+                                    prefilledKey = if (isPrompterSecured) providedPrompterKey else ""
+                                )
+                                sendHttpResponse(
+                                    out = out,
+                                    status = "200 OK",
+                                    contentType = "text/html; charset=utf-8",
+                                    body = html,
+                                    includeBody = method == "GET"
+                                )
                             }
-                            out.write(response.toByteArray(Charsets.UTF_8))
-                            if (method == "GET") out.write(body)
-                            out.flush()
-                            socket.close()
                         }
+
                         else -> {
-                            sendSimpleHttpError(out, "405 Method Not Allowed", "Utilisez GET, POST ou PUT.")
-                            socket.close()
+                            drainUnreadBodyQuietly(input, contentLength, isChunked)
+                            sendSimpleHttpError(
+                                out,
+                                "405 Method Not Allowed",
+                                "Méthode non supportée. Utilisez GET, HEAD, POST ou PUT.",
+                                extraHeaders = listOf("Allow" to "GET, HEAD, POST, PUT")
+                            )
                         }
                     }
                 }
-                else -> {
+
+                "/", "/index.html" -> {
+                    if (method != "GET" && method != "HEAD") {
+                        drainUnreadBodyQuietly(input, contentLength, isChunked)
+                        sendSimpleHttpError(
+                            out,
+                            "405 Method Not Allowed",
+                            "Méthode non supportée. Utilisez GET ou HEAD.",
+                            extraHeaders = listOf("Allow" to "GET, HEAD")
+                        )
+                        return
+                    }
                     val safeStation = HttpSecurityUtils.escapeHtml(currentStationName)
                     val safeMeta = HttpSecurityUtils.escapeHtml(currentFormattedMetadata)
                     val safeCodec = HttpSecurityUtils.escapeHtml(_activeCodecLabel.value)
@@ -1144,7 +1612,7 @@ class WebradioStreamEngine(private val context: Context) {
                             <div>
                               <button class="btn" onclick="restart()">Relancer le direct</button>
                             </div>
-                            <div class="sub" id="info">Flux local · $safeCodec · v1.5.0</div>
+                            <div class="sub" id="info">Flux local · $safeCodec · v1.6.0</div>
                           </div>
                           <script>
                             const qs = window.location.search || '';
@@ -1169,22 +1637,28 @@ class WebradioStreamEngine(private val context: Context) {
                         </body>
                         </html>
                     """.trimIndent().toByteArray(Charsets.UTF_8)
-                    val response = buildString {
-                        append("HTTP/1.1 200 OK\r\n")
-                        append("Content-Type: text/html; charset=utf-8\r\n")
-                        append("Content-Length: ${html.size}\r\n")
-                        append("Cache-Control: no-store\r\n")
-                        append("Connection: close\r\n")
-                        append("\r\n")
-                    }
-                    out.write(response.toByteArray(Charsets.UTF_8))
-                    out.write(html)
-                    out.flush()
-                    socket.close()
+                    sendHttpResponse(
+                        out = out,
+                        status = "200 OK",
+                        contentType = "text/html; charset=utf-8",
+                        body = html,
+                        includeBody = method == "GET"
+                    )
+                }
+
+                else -> {
+                    drainUnreadBodyQuietly(input, contentLength, isChunked)
+                    sendSimpleHttpError(out, "404 Not Found", "Route introuvable : $path")
                 }
             }
-        }.onFailure {
-            runCatching { socket.close() }
+        } catch (_: Exception) {
+            if (!streamingHandoff && out != null) {
+                sendSimpleHttpError(out, "500 Internal Server Error", "Erreur interne du serveur.")
+            }
+        } finally {
+            if (!streamingHandoff) {
+                closeGracefully(socket, out)
+            }
         }
     }
 

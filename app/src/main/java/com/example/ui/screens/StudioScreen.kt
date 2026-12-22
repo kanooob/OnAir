@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -112,6 +113,8 @@ fun StudioScreen(
     onTogglePrompterEnabled: (Boolean) -> Unit,
     onUpdatePrompterConfig: (PrompterConfig) -> Unit,
     onRefreshPrompterNetwork: () -> Unit,
+    onAdvancePrompterQueue: () -> Unit,
+    onClearPrompterQueue: () -> Unit,
     onNotify: (String) -> Unit,
     onNavigateToTab: (StudioTab) -> Unit,
     modifier: Modifier = Modifier
@@ -128,7 +131,15 @@ fun StudioScreen(
     val localPushEndpoint = if (state.localServerConnection is ConnectionState.Live) {
         val ip = state.telemetry.localServerIp ?: "127.0.0.1"
         val cfg = state.localServerConfig
-        val suffix = if (cfg.requireAuth && cfg.authToken.isNotBlank()) "?token=${cfg.authToken}" else ""
+        val params = buildList {
+            if (cfg.requireAuth && cfg.authToken.isNotBlank()) {
+                add("token=${Uri.encode(cfg.authToken)}")
+            }
+            if (state.prompter.requireAuth && state.prompter.authToken.isNotBlank()) {
+                add("key=${Uri.encode(state.prompter.authToken)}")
+            }
+        }
+        val suffix = if (params.isNotEmpty()) "?${params.joinToString("&")}" else ""
         "http://$ip:${cfg.port}/prompter$suffix"
     } else null
 
@@ -301,6 +312,8 @@ fun StudioScreen(
                 onOpenSettings = { showPrompterSettings = true },
                 onOpenFullscreen = { showPrompterFullscreen = true },
                 onRefreshNetwork = onRefreshPrompterNetwork,
+                onAdvanceQueue = onAdvancePrompterQueue,
+                onClearQueue = onClearPrompterQueue,
                 localPushEndpoint = localPushEndpoint
             )
         }
@@ -328,6 +341,7 @@ fun StudioScreen(
             config = state.prompter,
             networkState = state.prompterNetwork,
             onUpdateConfig = onUpdatePrompterConfig,
+            onAdvanceQueue = onAdvancePrompterQueue,
             onOpenSettings = { showPrompterSettings = true },
             onDismiss = { showPrompterFullscreen = false }
         )

@@ -29,11 +29,14 @@ import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.ClosedCaptionDisabled
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Done
 import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.HorizontalDivider
@@ -48,6 +51,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -58,6 +62,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -420,6 +425,8 @@ fun StudioPrompterCard(
     onOpenSettings: () -> Unit,
     onOpenFullscreen: () -> Unit,
     onRefreshNetwork: () -> Unit,
+    onAdvanceQueue: () -> Unit,
+    onClearQueue: () -> Unit,
     localPushEndpoint: String?,
     modifier: Modifier = Modifier
 ) {
@@ -483,6 +490,8 @@ fun StudioPrompterCard(
         return
     }
 
+    val queue = networkState.messages
+    val isSecured = config.requireAuth && config.authToken.isNotBlank()
     val displayedText = if (config.sourceMode == PrompterSourceMode.LOCAL) {
         config.localText
     } else {
@@ -492,8 +501,25 @@ fun StudioPrompterCard(
     val scrollState = rememberScrollState()
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
+    val headId = queue.firstOrNull()?.id ?: -1L
+    var firstItemHeightPx by remember(headId) { mutableIntStateOf(0) }
+    var lastPoppedHeadId by remember { mutableStateOf(-1L) }
 
-    LaunchedEffect(isScrolling, config.scrollSpeedPxPerSec, displayedText) {
+    LaunchedEffect(scrollState.value, firstItemHeightPx, queue.size, headId, config.sourceMode) {
+        if (config.sourceMode == PrompterSourceMode.NETWORK &&
+            queue.size > 1 &&
+            firstItemHeightPx > 0 &&
+            headId != lastPoppedHeadId &&
+            scrollState.value >= firstItemHeightPx
+        ) {
+            val offsetToTrim = firstItemHeightPx
+            lastPoppedHeadId = headId
+            onAdvanceQueue()
+            scrollState.scrollTo((scrollState.value - offsetToTrim).coerceAtLeast(0))
+        }
+    }
+
+    LaunchedEffect(isScrolling, config.scrollSpeedPxPerSec, displayedText.isNotBlank()) {
         if (!isScrolling || config.scrollSpeedPxPerSec <= 0f || displayedText.isBlank()) return@LaunchedEffect
         var lastNanos = 0L
         var carry = 0f
@@ -507,7 +533,7 @@ fun StudioPrompterCard(
                     if (intDelta > 0) {
                         val next = (scrollState.value + intDelta).coerceAtMost(scrollState.maxValue)
                         scrollState.dispatchRawDelta(intDelta.toFloat())
-                        if (next >= scrollState.maxValue && scrollState.maxValue > 0) {
+                        if (next >= scrollState.maxValue && scrollState.maxValue > 0 && queue.size <= 1) {
                             isScrolling = false
                         }
                     }
@@ -602,7 +628,77 @@ fun StudioPrompterCard(
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                     )
                 }
+                if (isSecured) {
+                    Surface(
+                        shape = RoundedCornerShape(99.dp),
+                        color = SignalEmerald.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, SignalEmerald.copy(alpha = 0.45f)),
+                        modifier = Modifier.testTag("prompter_secured_badge")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Lock,
+                                contentDescription = "Prompteur sécurisé",
+                                tint = SignalEmerald,
+                                modifier = Modifier.size(12.dp)
+                            )
+                        }
+                    }
+                }
+                if (config.sourceMode == PrompterSourceMode.NETWORK && queue.size > 1) {
+                    Surface(
+                        shape = RoundedCornerShape(99.dp),
+                        color = CueAmber.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, CueAmber.copy(alpha = 0.5f)),
+                        modifier = Modifier.testTag("prompter_queue_badge")
+                    ) {
+                        Text(
+                            text = "+${queue.size - 1}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = CueAmber,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                        )
+                    }
+                }
                 Spacer(modifier = Modifier.weight(1f))
+                if (config.sourceMode == PrompterSourceMode.NETWORK && queue.isNotEmpty()) {
+                    IconButton(
+                        onClick = {
+                            if (queue.size <= 1) isScrolling = false
+                            scope.launch {
+                                onAdvanceQueue()
+                                scrollState.scrollTo(0)
+                            }
+                        },
+                        modifier = Modifier.testTag("prompter_advance_button")
+                    ) {
+                        Icon(
+                            imageVector = if (queue.size > 1) Icons.Filled.SkipNext else Icons.Filled.Done,
+                            contentDescription = if (queue.size > 1) "Passer au message suivant" else "Marquer comme lu",
+                            tint = BroadcastCyan,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            isScrolling = false
+                            onClearQueue()
+                            scope.launch { scrollState.scrollTo(0) }
+                        },
+                        modifier = Modifier.testTag("prompter_clear_queue_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.DeleteOutline,
+                            contentDescription = "Vider la file du prompteur",
+                            tint = StudioInkMuted,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                }
                 if (config.sourceMode == PrompterSourceMode.NETWORK && config.networkUrl.isNotBlank()) {
                     IconButton(
                         onClick = onRefreshNetwork,
@@ -727,6 +823,51 @@ fun StudioPrompterCard(
                                 .fillMaxWidth()
                                 .padding(top = 18.dp)
                         )
+                    } else if (config.sourceMode == PrompterSourceMode.NETWORK && queue.isNotEmpty()) {
+                        queue.forEachIndexed { idx, item ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .then(
+                                        if (idx == 0) {
+                                            Modifier.onSizeChanged { sz -> firstItemHeightPx = sz.height }
+                                        } else Modifier
+                                    )
+                            ) {
+                                if (idx > 0) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(top = 14.dp, bottom = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        HorizontalDivider(
+                                            color = BroadcastCyan.copy(alpha = 0.45f),
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Text(
+                                            text = "À SUIVRE · ${item.receivedAt}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = BroadcastCyan
+                                        )
+                                        HorizontalDivider(
+                                            color = BroadcastCyan.copy(alpha = 0.45f),
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = item.text,
+                                    color = if (idx == 0) textColor else textColor.copy(alpha = 0.82f),
+                                    fontSize = config.fontSizeSp.sp,
+                                    lineHeight = (config.fontSizeSp * config.lineHeightMultiplier).sp,
+                                    textAlign = if (config.alignCenter) TextAlign.Center else TextAlign.Start,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(120.dp))
                     } else {
                         Text(
                             text = displayedText,

@@ -94,6 +94,7 @@ class RadioPreferencesRepository(private val context: Context) {
         val PROMPTER_GUIDE = booleanPreferencesKey("prompter_guide")
         val PROMPTER_CENTER = booleanPreferencesKey("prompter_center")
         val PROMPTER_TONE = stringPreferencesKey("prompter_tone")
+        val PROMPTER_REQUIRE_AUTH = booleanPreferencesKey("prompter_require_auth")
 
         val MIXER_ENABLED_SOURCES = stringPreferencesKey("mixer_enabled_sources")
         val MIXER_MIC_VOL = floatPreferencesKey("mixer_mic_vol")
@@ -227,7 +228,9 @@ class RadioPreferencesRepository(private val context: Context) {
             mirrorHorizontal = prefs[Keys.PROMPTER_MIRROR] ?: false,
             showReadingGuide = prefs[Keys.PROMPTER_GUIDE] ?: true,
             alignCenter = prefs[Keys.PROMPTER_CENTER] ?: false,
-            textTone = prompterTone
+            textTone = prompterTone,
+            requireAuth = prefs[Keys.PROMPTER_REQUIRE_AUTH] ?: false,
+            authToken = secretStore.getPrompterToken()
         )
 
         PersistedRadioState(
@@ -342,6 +345,7 @@ class RadioPreferencesRepository(private val context: Context) {
     }
 
     suspend fun savePrompter(config: PrompterConfig) {
+        secretStore.savePrompterToken(config.authToken)
         context.radioDataStore.edit { prefs ->
             prefs[Keys.PROMPTER_ENABLED] = config.enabled
             prefs[Keys.PROMPTER_SOURCE_MODE] = config.sourceMode.name
@@ -355,6 +359,7 @@ class RadioPreferencesRepository(private val context: Context) {
             prefs[Keys.PROMPTER_GUIDE] = config.showReadingGuide
             prefs[Keys.PROMPTER_CENTER] = config.alignCenter
             prefs[Keys.PROMPTER_TONE] = config.textTone.name
+            prefs[Keys.PROMPTER_REQUIRE_AUTH] = config.requireAuth
         }
     }
 
