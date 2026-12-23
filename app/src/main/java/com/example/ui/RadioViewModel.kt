@@ -167,12 +167,14 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
                     talkMode = saved.talkMode,
                     prompter = saved.prompter,
                     prompterNetwork = engines.prompterNetworkState.value,
+                    currentLocalIndex = engines.getCurrentLocalIndexSnapshot().takeIf { it in saved.localQueue.indices } ?: state.currentLocalIndex,
                     isPhoneBroadcastLive = engines.phoneBroadcastActive,
                     talkState = if (micEngine.telemetry.value.isActive) TalkState.LIVE_MIC else state.talkState
                 )
             }
             engines.applyPrompterConfig(saved.prompter)
             applyMixerToEngines()
+            syncPlaybackContextToService()
             refreshFormattedMetadata(forceSend = false)
         }
 
@@ -475,8 +477,22 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun syncPlaybackContextToService() {
+        val state = _uiState.value
+        engines.syncPlaybackContext(
+            localQueue = state.localQueue,
+            currentLocalIndex = state.currentLocalIndex,
+            autoAdvance = state.settings.autoAdvancePlaylist,
+            activeSource = state.activeSource,
+            metadataTemplate = state.settings.metadataTemplate,
+            stationName = state.icecastConfig.stationName.ifBlank { state.localServerConfig.stationName },
+            autoUpdateStreamMetadata = state.settings.autoUpdateStreamMetadata
+        )
+    }
+
     private fun refreshFormattedMetadata(forceSend: Boolean) {
         val state = _uiState.value
+        syncPlaybackContextToService()
         val formatted = MetadataFormatter.format(
             template = state.settings.metadataTemplate,
             nowPlaying = state.nowPlaying,
@@ -1726,6 +1742,7 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        syncPlaybackContextToService()
         musicEnergyJob?.cancel()
         metadataClockJob?.cancel()
         bannerJob?.cancel()
@@ -1737,6 +1754,8 @@ class RadioViewModel(application: Application) : AndroidViewModel(application) {
         engines.onLocalTrackCompleted = null
         engines.onPlaybackError = null
         engines.onPrompterMessageEnqueued = null
+        engines.onBackgroundTrackAdvanced = null
+        engines.onBackgroundMetadataChanged = null
         RadioBroadcastService.onStopRequested = null
         super.onCleared()
     }

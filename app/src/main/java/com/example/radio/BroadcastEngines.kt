@@ -1,11 +1,15 @@
 package com.example.radio
 
 import android.content.Context
+import com.example.model.AudioSourceType
+import com.example.model.AudioTrackItem
 import com.example.model.ConnectionState
+import com.example.model.NowPlayingInfo
 import com.example.model.PrompterConfig
 import com.example.model.PrompterNetworkState
 import com.example.model.PrompterQueueItem
 import com.example.model.PrompterSourceMode
+import com.example.model.TalkState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -16,6 +20,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -67,6 +72,55 @@ class BroadcastEngines(context: Context) {
     @Volatile
     var onPrompterMessageEnqueued: ((time: String) -> Unit)? = null
 
+    @Volatile
+    var onBackgroundTrackAdvanced: ((index: Int, track: AudioTrackItem) -> Unit)? = null
+
+    @Volatile
+    var onBackgroundMetadataChanged: ((formatted: String) -> Unit)? = null
+
+    // Service-owned playback & metadata snapshot so auto-advance and ICY updates survive ViewModel destruction
+    @Volatile
+    private var localQueueSnapshot: List<AudioTrackItem> = emptyList()
+    @Volatile
+    private var currentLocalIndexSnapshot: Int = -1
+    @Volatile
+    private var autoAdvancePlaylist: Boolean = true
+    @Volatile
+    private var activeSourceSnapshot: AudioSourceType = AudioSourceType.LOCAL_FILES
+    @Volatile
+    private var metadataTemplateSnapshot: String = MetadataFormatter.DEFAULT_TEMPLATE
+    @Volatile
+    private var stationNameSnapshot: String = "OnAir"
+    @Volatile
+    private var autoUpdateStreamMetadataSnapshot: Boolean = true
+    @Volatile
+    private var latestRelayTitle: String = ""
+    @Volatile
+    private var latestRelayArtist: String = ""
+
+    private var metadataClockJob: Job? = null
+
+    fun syncPlaybackContext(
+        localQueue: List<AudioTrackItem>,
+        currentLocalIndex: Int,
+        autoAdvance: Boolean,
+        activeSource: AudioSourceType,
+        metadataTemplate: String,
+        stationName: String,
+        autoUpdateStreamMetadata: Boolean
+    ) {
+        localQueueSnapshot = localQueue
+        currentLocalIndexSnapshot = currentLocalIndex
+        autoAdvancePlaylist = autoAdvance
+        activeSourceSnapshot = activeSource
+        metadataTemplateSnapshot = metadataTemplate
+        stationNameSnapshot = stationName.ifBlank { "OnAir" }
+        autoUpdateStreamMetadataSnapshot = autoUpdateStreamMetadata
+        ensureMetadataClockRunning()
+    }
+
+    fun getCurrentLocalIndexSnapshot(): Int = currentLocalIndexSnapshot
+
     // Service-owned prompter state & polling so background / screen-off keeps queuing messages
     private val _prompterNetworkState = MutableStateFlow(PrompterNetworkState())
     val prompterNetworkState: StateFlow<PrompterNetworkState> = _prompterNetworkState.asStateFlow()
@@ -95,7 +149,18 @@ class BroadcastEngines(context: Context) {
             streamEngine.pushMusicPcmShorts(samples, count)
         },
         onMetadataUpdate = { title, artist ->
-            onExternalRelayMetadata?.invoke(title, artist)
+            latestRelayTitle = title
+            latestRelayArtist = artist
+            val uiHandler = onExternalRelayMetadata
+            if (uiHandler != null) {
+                uiHandler(title, artist)
+            } else if (activeSourceSnapshot == AudioSourceType.EXTERNAL_STREAM) {
+                pushMetadataFromService(
+                    title = title,
+                    artist = artist,
+                    forcePush = true
+                )
+            }
         },
         onError = { msg ->
             onExternalRelayError?.invoke(msg)
@@ -104,9 +169,105 @@ class BroadcastEngines(context: Context) {
 
     val playerEngine = RadioPlayerEngine(
         context = appContext,
-        onTrackCompleted = { onLocalTrackCompleted?.invoke() },
+        onTrackCompleted = {
+            val uiHandler = onLocalTrackCompleted
+            if (uiHandler != null) {
+                uiHandler()
+            } else {
+                advanceLocalTrackInService()
+            }
+        },
         onPlaybackError = { msg -> onPlaybackError?.invoke(msg) }
     )
+
+    private fun advanceLocalTrackInService() {
+        val queue = localQueueSnapshot
+        if (!autoAdvancePlaylist || queue.isEmpty()) {
+            localPcmDecoder.stop()
+            return
+        }
+        val nextIdx = (currentLocalIndexSnapshot + 1) % queue.size
+        val nextTrack = queue[nextIdx]
+        currentLocalIndexSnapshot = nextIdx
+        streamEngine.clearMusicBuffer()
+        playerEngine.playTrack(nextTrack)
+        localPcmDecoder.start(nextTrack.uriString)
+        pushMetadataFromService(
+            title = nextTrack.title,
+            artist = nextTrack.artist,
+            album = nextTrack.album,
+            forcePush = true
+        )
+        onBackgroundTrackAdvanced?.invoke(nextIdx, nextTrack)
+    }
+
+    private fun pushMetadataFromService(
+        title: String,
+        artist: String,
+        album: String = "",
+        forcePush: Boolean
+    ) {
+        val isMicLive = micEngine.telemetry.value.isActive
+        val np = NowPlayingInfo(
+            title = title,
+            artist = artist,
+            album = album,
+            isPlaying = true,
+            sourceType = activeSourceSnapshot
+        )
+        val formatted = MetadataFormatter.format(
+            template = metadataTemplateSnapshot,
+            nowPlaying = np,
+            stationName = stationNameSnapshot,
+            talkState = if (isMicLive) TalkState.LIVE_MIC else TalkState.IDLE,
+            activeSource = activeSourceSnapshot
+        )
+        streamEngine.updateMetadata(
+            formatted = formatted,
+            title = title,
+            artist = artist,
+            isMicLive = isMicLive,
+            sendToIcecast = autoUpdateStreamMetadataSnapshot,
+            forcePush = forcePush
+        )
+        onBackgroundMetadataChanged?.invoke(formatted)
+    }
+
+    private fun ensureMetadataClockRunning() {
+        if (metadataClockJob?.isActive == true) return
+        metadataClockJob = serviceScope.launch {
+            while (isActive) {
+                delay(15_000L)
+                if (!isActuallyLive()) continue
+                if (onExternalRelayMetadata != null) continue
+                when (activeSourceSnapshot) {
+                    AudioSourceType.LOCAL_FILES -> {
+                        val np = playerEngine.nowPlaying.value
+                        if (np.title.isNotBlank()) {
+                            pushMetadataFromService(
+                                title = np.title,
+                                artist = np.artist,
+                                album = np.album,
+                                forcePush = false
+                            )
+                        }
+                    }
+                    AudioSourceType.EXTERNAL_STREAM -> {
+                        val relay = externalStreamRelay.state.value
+                        val title = latestRelayTitle.ifBlank { relay.title }
+                        val artist = latestRelayArtist.ifBlank { relay.artist }
+                        if (title.isNotBlank()) {
+                            pushMetadataFromService(
+                                title = title,
+                                artist = artist,
+                                forcePush = false
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     @Volatile
     private var routingStarted = false
@@ -320,6 +481,8 @@ class BroadcastEngines(context: Context) {
         stopAllBroadcast()
         prompterPollJob?.cancel()
         prompterPollJob = null
+        metadataClockJob?.cancel()
+        metadataClockJob = null
         speechEngine.release()
         playerEngine.release()
         routingManager.stop()

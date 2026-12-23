@@ -199,4 +199,49 @@ class ExampleRobolectricTest {
       engine.stopAll()
     }
   }
+
+  @Test
+  fun `prompter html safely escapes special characters in auth key literal`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val (engine, port) = startEngineOnFreePort(context)
+    try {
+      val trickyKey = "k'\"\\test"
+      engine.setPrompterEnabled(true)
+      engine.setPrompterSecurity(requireAuth = true, token = trickyKey)
+
+      val encoded = java.net.URLEncoder.encode(trickyKey, "UTF-8")
+      val get = sendRawHttp(port, "GET", "/prompter?key=$encoded")
+      assertEquals(200, get.statusCode)
+      assertTrue("Expected JSON-quoted JS string", get.body.contains("let authKey = \"k'\\\"\\\\test\""))
+      assertTrue("Expected 429 Retry-After message in poll/send script", get.body.contains("Bloqué temporairement"))
+    } finally {
+      engine.stopAll()
+    }
+  }
+
+  @Test
+  fun `broadcast service declares mediaPlayback and microphone foreground types`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val cn = android.content.ComponentName(context, com.example.radio.RadioBroadcastService::class.java)
+    val info = context.packageManager.getServiceInfo(cn, 0)
+    val expected = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
+      android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+    assertEquals(expected, info.foregroundServiceType and expected)
+  }
+
+  @Test
+  fun `transcription engine fallback label clearly warns about Android voice service`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val engine = com.example.radio.SpeechTranscriptionEngine(context)
+    try {
+      assertEquals(
+        "Peut passer par le service vocal Android",
+        engine.state.value.engineLabel
+      )
+      // Feeding PCM while no pipe is active must be a fast non-blocking no-op
+      engine.feedAudioPcm44k(ByteArray(1764 * 2), 1764 * 2)
+    } finally {
+      engine.release()
+    }
+  }
 }

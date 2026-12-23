@@ -15,12 +15,21 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import com.example.model.TranscriptionLine
 import com.example.model.TranscriptionUiState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.io.OutputStream
 import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 class SpeechTranscriptionEngine(context: Context) {
@@ -40,7 +49,10 @@ class SpeechTranscriptionEngine(context: Context) {
     private var consecutiveAudioErrors: Int = 0
     private var restartRunnable: Runnable? = null
 
+    private val pipeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val pipeLock = Any()
+    private val pipeQueue = ArrayBlockingQueue<ByteArray>(PIPE_QUEUE_CAPACITY)
+    private var pipeWriterJob: Job? = null
     @Volatile
     private var pipeWriteStream: OutputStream? = null
     @Volatile
@@ -107,26 +119,21 @@ class SpeechTranscriptionEngine(context: Context) {
             destroyRecognizer()
             _state.update { it.copy(isListening = false, partialText = "") }
         }
+        pipeScope.cancel()
     }
 
     /**
-     * Streams live mixed PCM (44.1 kHz mono 16-bit) into the active API 33+ SpeechRecognizer
-     * pipe after resampling to 16 kHz so SpeechRecognizer doesn't fight AudioRecord for the mic.
+     * Enqueues live mixed PCM (44.1 kHz mono 16-bit) for the active API 33+ SpeechRecognizer
+     * pipe without ever blocking the real-time MicrophoneEngine capture thread.
      */
     fun feedAudioPcm44k(pcmBytes: ByteArray, length: Int) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || !useAudioPipe) return
-        val stream = pipeWriteStream ?: return
-        if (length <= 0) return
+        if (pipeWriteStream == null || length <= 0) return
         val pcm16k = MicPcmUtils.resamplePcm16To16k(pcmBytes, length, 44100, 16000)
         if (pcm16k.isEmpty()) return
-        synchronized(pipeLock) {
-            val active = pipeWriteStream ?: return
-            runCatching {
-                active.write(pcm16k)
-                active.flush()
-            }.onFailure {
-                closePipeLocked()
-            }
+        if (!pipeQueue.offer(pcm16k)) {
+            pipeQueue.poll()
+            pipeQueue.offer(pcm16k)
         }
     }
 
@@ -251,7 +258,10 @@ class SpeechTranscriptionEngine(context: Context) {
                     synchronized(pipeLock) {
                         pipeReadFd = pipe[0]
                         pipeWriteFd = pipe[1]
-                        pipeWriteStream = ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])
+                        val stream = ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])
+                        pipeWriteStream = stream
+                        pipeQueue.clear()
+                        startPipeWriterLocked(stream)
                     }
                     putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, pipe[0])
                     putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
@@ -293,11 +303,36 @@ class SpeechTranscriptionEngine(context: Context) {
             }
     }
 
+    private fun startPipeWriterLocked(stream: OutputStream) {
+        pipeWriterJob?.cancel()
+        pipeWriterJob = pipeScope.launch {
+            while (isActive && pipeWriteStream === stream) {
+                val frame = runCatching { pipeQueue.poll(250L, TimeUnit.MILLISECONDS) }.getOrNull() ?: continue
+                val ok = runCatching {
+                    stream.write(frame)
+                    stream.flush()
+                    true
+                }.getOrDefault(false)
+                if (!ok) {
+                    synchronized(pipeLock) {
+                        if (pipeWriteStream === stream) {
+                            closePipeLocked()
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+
     private fun closePipe() = synchronized(pipeLock) {
         closePipeLocked()
     }
 
     private fun closePipeLocked() {
+        pipeWriterJob?.cancel()
+        pipeWriterJob = null
+        pipeQueue.clear()
         runCatching { pipeWriteStream?.close() }
         pipeWriteStream = null
         runCatching { pipeWriteFd?.close() }
@@ -549,5 +584,6 @@ class SpeechTranscriptionEngine(context: Context) {
 
     companion object {
         private const val MAX_LINES = 60
+        private const val PIPE_QUEUE_CAPACITY = 24
     }
 }

@@ -456,13 +456,24 @@ data class RadioUiState(
 )
 
 fun defaultSemVerInfo(): SemVerEvaluation = SemVerEvaluation(
-    versionName = "1.7.0",
-    versionCode = 9,
+    versionName = "1.7.1",
+    versionCode = 10,
     appId = "fr.galaxie.radio",
     majorJustification = "1 — Données, playlists, réglages Icecast/Wi-Fi et contrats /stream & /status entièrement rétrocompatibles.",
-    minorJustification = "7 — Durcissement prompteur (404 quand désactivé, plafond cumulé 256 Ko, limitation de tentatives par IP + alertes UI), transparence du moteur de transcription et exécution de la transcription/polling prompteur dans le service de premier plan avec verrous CPU/Wi-Fi.",
-    patchJustification = "0 — Nouvelle version mineure regroupant ces améliorations fonctionnelles, de sécurité et de continuité en arrière-plan.",
+    minorJustification = "7 — Périmètre fonctionnel identique à 1.7.0 (sécurité prompteur, transparence transcription et exécution dans le service foreground).",
+    patchJustification = "1 — Correctifs ciblés : échappement JS du jeton prompteur, écriture non bloquante vers SpeechRecognizer, messages 429 dans la page web prompteur et continuité playlist/métadonnées dans BroadcastEngines après destruction de l'UI.",
     changelog = listOf(
+        SemVerChange(
+            version = "1.7.1",
+            date = "Déc. 2026",
+            typeLabel = "CORRECTIFS SÉCURITÉ & ARRIÈRE-PLAN",
+            summary = "Échappement JS /prompter, pipe vocal non bloquant et relais playlist/métadonnées dans le service",
+            details = listOf(
+                "Prompteur web : lecture synchronisée du texte, échappement JS sécurisé (JSONObject.quote) des chemins/jetons et affichage du délai Retry-After sur réponse 429",
+                "Transcription API 33+ : file bornée non bloquante et tâche IO dédiée vers SpeechRecognizer pour ne jamais bloquer la capture micro en direct",
+                "BroadcastEngines : enchaînement automatique de la playlist locale, horloge métadonnées et relais ICY maintenus dans le service même si l'Activity/ViewModel est recréée"
+            )
+        ),
         SemVerChange(
             version = "1.7.0",
             date = "Déc. 2026",

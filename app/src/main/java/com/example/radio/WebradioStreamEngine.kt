@@ -1051,10 +1051,11 @@ class WebradioStreamEngine(private val context: Context) {
     }
 
     private fun buildPrompterHtml(path: String, isSecured: Boolean, prefilledKey: String = ""): ByteArray {
+        val textSnapshot = synchronized(prompterTextLock) { currentPrompterText }
         val safeStation = HttpSecurityUtils.escapeHtml(currentStationName)
-        val safeText = HttpSecurityUtils.escapeHtml(currentPrompterText)
-        val safePath = HttpSecurityUtils.escapeHtml(path)
-        val safePrefilledKey = HttpSecurityUtils.escapeHtml(prefilledKey)
+        val safeText = HttpSecurityUtils.escapeHtml(textSnapshot)
+        val jsPath = JSONObject.quote(path)
+        val jsPrefilledKey = JSONObject.quote(prefilledKey)
         val lockButtonHtml = if (isSecured) {
             """<button type="button" class="lock-btn" id="lockBtn" title="Verrouiller">Verrouiller</button>"""
         } else ""
@@ -1110,10 +1111,10 @@ class WebradioStreamEngine(private val context: Context) {
               </div>
               <script>
                 const qs = window.location.search || '';
-                const apiPath = '$safePath';
+                const apiPath = $jsPath;
                 const params = new URLSearchParams(qs);
                 const keyStorage = 'onair_prompter_key';
-                let authKey = '$safePrefilledKey' || params.get('key') || params.get('token') || sessionStorage.getItem(keyStorage) || '';
+                let authKey = $jsPrefilledKey || params.get('key') || params.get('token') || sessionStorage.getItem(keyStorage) || '';
                 if (authKey) sessionStorage.setItem(keyStorage, authKey);
 
                 const apiUrl = apiPath + (qs ? qs + '&format=json' : '?format=json');
@@ -1157,6 +1158,11 @@ class WebradioStreamEngine(private val context: Context) {
                       window.location.reload();
                       return;
                     }
+                    if (r.status === 429) {
+                      const retry = r.headers.get('Retry-After') || 'quelques';
+                      statusEl.textContent = 'Bloqué temporairement (' + retry + ' s)';
+                      return;
+                    }
                     if (!r.ok) { statusEl.textContent = 'Erreur HTTP ' + r.status; return; }
                     const j = await r.json();
                     if (j.updatedAt !== lastUpdated) {
@@ -1184,6 +1190,11 @@ class WebradioStreamEngine(private val context: Context) {
                     if (r.status === 401) {
                       sessionStorage.removeItem(keyStorage);
                       window.location.reload();
+                      return;
+                    }
+                    if (r.status === 429) {
+                      const retry = r.headers.get('Retry-After') || 'quelques';
+                      statusEl.textContent = 'Trop de tentatives. Réessayez dans ' + retry + ' s.';
                       return;
                     }
                     if (r.ok) {
@@ -1217,7 +1228,7 @@ class WebradioStreamEngine(private val context: Context) {
 
     private fun buildPrompterAuthHtml(path: String): ByteArray {
         val safeStation = HttpSecurityUtils.escapeHtml(currentStationName)
-        val safePath = HttpSecurityUtils.escapeHtml(path)
+        val jsPath = JSONObject.quote(path)
         return """
             <!DOCTYPE html>
             <html lang="fr">
@@ -1250,7 +1261,7 @@ class WebradioStreamEngine(private val context: Context) {
                 </form>
               </div>
               <script>
-                const path = '$safePath';
+                const path = $jsPath;
                 const errEl = document.getElementById('err');
                 const codeEl = document.getElementById('code');
                 const saved = sessionStorage.getItem('onair_prompter_key');
